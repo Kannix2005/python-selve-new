@@ -57,6 +57,7 @@ markers = [
     "asyncio: marks tests as async tests",
     "integration: marks tests as integration tests",
     "unit: marks tests as unit tests",
+    "hardware: marks tests that require a physical Selve gateway",
 ]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
