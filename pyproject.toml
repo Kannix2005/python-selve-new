@@ -41,6 +41,9 @@ Homepage = "https://github.com/Kannix2005/python-selve-new"
 # ... other project metadata fields as listed in:
 #     https://packaging.python.org/en/latest/guides/writing-pyproject-toml/
 
+[tool.setuptools.packages.find]
+include = ["selve*"]
+
 [tool.setuptools_scm]
 write_to = "selve/_version.py"
 version_scheme = "post-release"
