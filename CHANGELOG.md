@@ -2,6 +2,42 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.6.0] - 2026-12-16
+
+Result of a full code review, checked against the official Selve XML specification 2.0.2. Every fix below has a regression test.
+
+### Fixed - unwanted movement
+- **A group no longer starts moving again after STOP.** A group command without a positive reply was blindly sent a second time, even if a STOP had been sent in between. Drive commands are now only repeated while no newer drive command was requested for any of the covers involved.
+- **IVEO covers no longer start again after STOP.** Each IVEO telegram is repeated three times because the protocol is one-way; a STOP during the first two seconds was followed by the remaining "UP"/"DOWN" repeats. A newer command for the same actor now ends the repeats of the older one, and the older one no longer overwrites the cover's state.
+- **A cover stopped by an obstacle or a wall switch is not driven again.** The movement check from 2.5.20 only looked at the last reported state, so a cover that stopped within about 1 % counted as "never moved" and was re-sent up to twice. Any reported movement in the right direction now counts for good, and nothing is re-sent while the motor reports an obstacle, overload or a weather/glass alarm.
+- **IVEO ids are rejected by commands that only exist for Commeo** (`moveDevicePos`, `moveDeviceStepUp`/`Down`, `deviceSavePos1`/`2`): they were sent to the Commeo device with the same number, i.e. a different cover. They raise `ValueError` now.
+- **STOP no longer waits up to 5 s** behind another command the gateway has not answered.
+- `iveoTeach`, `iveoLearn`, `senSimDrive`, `deviceSetFunction` and the gateway resets are never repeated automatically. IVEO teach toggles: a second telegram can unpair the motor that the first one just paired.
+- A command whose caller already timed out is no longer sent late (and then again by the caller). A STOP is always sent.
+
+### Fixed - connection
+- `stopGateway()` cancels all background tasks (movement polling, re-sends, movement checks, IVEO timers, recovery) and the workers cannot be restarted by a late command. Previously an unloaded instance could reopen the port and keep sending. Waiting callers get `False` immediately. `setup()`, `discover()` and `check_port()` make the instance usable again.
+- Recovery only switches to another serial port if a Selve gateway answers there. It used to take the first port that could be opened, for example a Zigbee stick.
+- If the gateway does not answer during discovery, `setup()` closes the port, switches the gateway's events back on and raises `CommunicationError`, instead of scanning the other ports while a second reader keeps running on the first one. A gateway that is still starting up also raises instead of returning an empty device list.
+- The serial reader survives a failed reopen after an idle timeout.
+- A restarted movement poll or IVEO timer can be stopped again; the cancelled predecessor removed its successor's entry.
+- Cancelling `stopWorker()`/`stop_reader()` is no longer swallowed.
+
+### Fixed - protocol
+- **Step commands use the angle in degrees** (spec 9.1.2: 1 = 1 degree). 10 degrees was sent as 1820.
+- `senderTeachResult`: time left, sender id and event were read from the wrong fields.
+- `scanResult`, `sensorTeachResult` and `senderTeachResult` return the result. They always ran into a 20 s timeout and returned `False`.
+- `setEvents` with bools and `senSimDrive` sent text (`True`, `SenSimCommandType.DRIVEUP`) instead of numbers.
+- Positions are rounded instead of truncated; most percentages came back 1 % too low.
+- Labels are checked against the specification (max. 23 bytes UTF-8, none of `& < > " '`) and raise `ValueError`. Such labels produced invalid XML.
+- Unknown enum values from newer firmware fall back to unknown instead of dropping the whole response.
+- `groupWrite` with a dict ignores ids whose value is `False`; `iveoGetType().activity` is a real bool.
+
+### Changed
+- `list_ports()` uses serialx. It needed pyserial, which was never declared as a dependency, and silently returned nothing without it.
+- Removed the unused dependencies requests, pybase64, nest_asyncio and aioconsole, and the redundant `setup.py`.
+- Requires Python 3.10 or newer; CI also runs on 3.14. Publishing requires a real version tag, not just a ref starting with "v".
+
 ## [2.5.20] - 2026-10-13
 
 ### Fixed

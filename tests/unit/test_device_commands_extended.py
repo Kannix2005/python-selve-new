@@ -109,7 +109,7 @@ class TestSelveDeviceCommandsExtended(unittest.TestCase):
         response = DeviceGetValuesResponse("test", parameters)
         self.assertEqual(response.name, "Test Device")
         self.assertEqual(response.movementState, MovementState.STOPPED_OFF)
-        self.assertAlmostEqual(response.value, 49.0, places=1)
+        self.assertEqual(response.value, 50)
         self.assertAlmostEqual(response.targetValue, 100.0, places=1)
         self.assertEqual(response.dayMode, DayMode.NIGHTMODE)
 

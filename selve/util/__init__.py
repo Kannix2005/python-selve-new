@@ -1,5 +1,9 @@
 import base64
+import logging
+from xml.sax.saxutils import escape
 from selve.util.protocol import *
+
+_LOGGER = logging.getLogger(__name__)
 
 class Command():
     def __init__(self, method_name, parameters = []) -> None:
@@ -12,6 +16,8 @@ class Command():
             if (len(self.parameters) > 0):
                 xmlstr += "<array>"
                 for typ, val in self.parameters:
+                    if typ == ParameterType.STRING:
+                        val = escape(str(val))
                     xmlstr+="<{0}>{1}</{0}>".format(typ.value, val)
                 xmlstr += "</array>"
             xmlstr+= "</methodCall>"
@@ -48,7 +54,7 @@ class CommeoDeviceEventResponse(MethodResponse):
         super().__init__(name, parameters)
         self.name = parameters[0][1] if parameters[0][1] else ""
         self.id = int(parameters[1][1])
-        self.actorState = MovementState(int(parameters[2][1])) if int(parameters[2][1]) and int(parameters[2][1]) < 4 else MovementState(0)
+        self.actorState = Util.toEnum(MovementState, parameters[2][1], MovementState.UNKOWN)
         self.value = Util.valueToPercentage(int(parameters[3][1]))
         self.targetValue = Util.valueToPercentage(int(parameters[4][1]))
 
@@ -63,8 +69,8 @@ class CommeoDeviceEventResponse(MethodResponse):
         self.windAlarm = bArr[7]
         self.rainAlarm = bArr[8]
         self.freezingAlarm = bArr[9]
-        self.dayMode = DayMode(int(parameters[6][1]))
-        self.deviceType = DeviceType(int(parameters[7][1]))
+        self.dayMode = Util.toEnum(DayMode, parameters[6][1], DayMode.UNKOWN)
+        self.deviceType = Util.toEnum(DeviceType, parameters[7][1], DeviceType.UNKNOWN)
 
 class LogEventResponse(MethodResponse):
     def __init__(self, name, parameters):
@@ -73,7 +79,7 @@ class LogEventResponse(MethodResponse):
         self.logStamp = str(parameters[1][1])
         self.logValue = str(parameters[2][1])
         self.logDescription = str(parameters[3][1])
-        self.logType = LogType(int(parameters[4][1]))
+        self.logType = Util.toEnum(LogType, parameters[4][1], LogType.INFO)
 
 class DutyCycleResponse(MethodResponse):
     def __init__(self, name, parameters):
@@ -85,11 +91,11 @@ class SensorEventResponse(MethodResponse):
     def __init__(self, name, parameters):
         super().__init__(name, parameters)
         self.id = int(parameters[0][1])
-        self.windDigital = windDigital(int(parameters[1][1]))
-        self.rainDigital = rainDigital(int(parameters[2][1]))
-        self.tempDigital = tempDigital(int(parameters[3][1]))
-        self.lightDigital = lightDigital(int(parameters[4][1]))
-        self.sensorState = SensorState(int(parameters[5][1]))
+        self.windDigital = Util.toEnum(windDigital, parameters[1][1], windDigital.NONE)
+        self.rainDigital = Util.toEnum(rainDigital, parameters[2][1], rainDigital.NONE)
+        self.tempDigital = Util.toEnum(tempDigital, parameters[3][1], tempDigital.NONE)
+        self.lightDigital = Util.toEnum(lightDigital, parameters[4][1], lightDigital.NONE)
+        self.sensorState = Util.toEnum(SensorState, parameters[5][1], SensorState.INVALID)
         self.tempAnalog = int(parameters[6][1])
         self.windAnalog = int(parameters[7][1])
         self.sun1Analog = int(parameters[8][1])
@@ -102,7 +108,7 @@ class SenderEventResponse(MethodResponse):
         super().__init__(name, parameters)
         self.senderName = str(parameters[0][1])
         self.id = int(parameters[1][1])
-        self.event = senderEvents(int(parameters[2][1]))
+        self.event = Util.toEnum(senderEvents, parameters[2][1], senderEvents.UNKNOWN)
 
 class ErrorResponse:
     def __init__(self, message, code):
@@ -124,6 +130,9 @@ class Util():
     @classmethod
     def multimask(self, ids):
         mask = 64 * [0]
+        if isinstance(ids, dict):
+            # {id: flag}: only ids whose flag is truthy are part of the mask
+            ids = [k for k, v in ids.items() if v]
         for id in ids:
             newid = int((int(id) // 8) * 8  + 7 - (int(id) % 8))
             mask[newid] = 1
@@ -197,17 +206,49 @@ class Util():
         raw = int(value)
         if raw == self.UNKNOWN_POSITION_RAW:
             return None
-        return int((raw / 65535)*100)
+        return round((raw / 65535)*100)
     @classmethod
     def valueToDegrees(self, value):
         return int((int(value) / 65535)*360)
 
     @classmethod
     def percentageToValue(self, perc):
-        return int((65535/100)*(int(perc)))
+        raw = round((65535/100)*(int(perc)))
+        # 0x8000 means "unknown" on the wire, never emit it as a real position
+        return self.UNKNOWN_POSITION_RAW - 1 if raw == self.UNKNOWN_POSITION_RAW else raw
     @classmethod
     def degreesToValue(self, perc):
         return int((65535/360)*(int(perc)))
+
+    @classmethod
+    def toEnum(self, enum_class, raw, default):
+        """Convert a raw response value to an enum member.
+
+        Newer firmware may report values this library does not know yet;
+        raising there would drop the whole response, so fall back to default.
+        """
+        try:
+            return enum_class(int(raw))
+        except (ValueError, TypeError):
+            _LOGGER.debug("Unknown %s value %r, using %s", enum_class.__name__, raw, default)
+            return default
+
+    # Spec 1.2: strings must not contain these; names are at most 23 bytes UTF-8
+    LABEL_FORBIDDEN_CHARS = "&<>\"'"
+    LABEL_MAX_BYTES = 23
+
+    @classmethod
+    def checkLabel(self, name):
+        """Return name if it is a valid gateway label, else raise ValueError."""
+        name = str(name)
+        bad = [c for c in self.LABEL_FORBIDDEN_CHARS if c in name]
+        if bad:
+            raise ValueError("Label %r contains characters the gateway does not allow: %s"
+                             % (name, " ".join(bad)))
+        if len(name.encode("utf-8")) > self.LABEL_MAX_BYTES:
+            raise ValueError("Label %r is longer than %d bytes in UTF-8"
+                             % (name, self.LABEL_MAX_BYTES))
+        return name
 
     @classmethod
     def intToBoolarray(self, value):

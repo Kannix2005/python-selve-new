@@ -116,7 +116,7 @@ class TestMockDevicesAndGroups:
         # Mock state response (gateway ready)
         state_response = MagicMock(spec=ServiceGetStateResponse)
         state_response.name = "selve.GW.service.getState"
-        state_response.parameters = [(None, 1)]  # ServiceState.READY = 1
+        state_response.parameters = [(None, 3)]  # ServiceState.READY = 3
         
         # Mock event response
         event_response = MagicMock(spec=ParamSetEventResponse)

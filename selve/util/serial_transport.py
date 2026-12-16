@@ -114,10 +114,8 @@ class SerialTransport:
         if self._reader_task:
             self._logger.info("Serial: stopping reader task")
             self._reader_task.cancel()
-            try:
-                await self._reader_task
-            except asyncio.CancelledError:
-                pass
+            # wait() keeps a cancellation of the caller apart from the reader's
+            await asyncio.wait({self._reader_task})
             self._reader_task = None
             self._logger.info("Serial: reader task stopped")
 
@@ -149,8 +147,7 @@ class SerialTransport:
                 buffer = b""
                 await self.close()
                 await asyncio.sleep(1.0)
-                await self.ensure_open()
-                continue
+                continue  # reopened (and errors handled) at the top of the loop
             except asyncio.CancelledError:
                 self._logger.info("Serial: reader loop cancelled")
                 break

@@ -43,7 +43,7 @@ class DeviceSetFunction(GatewayCommand):
 
 class DeviceSetLabel(GatewayCommand):
     def __init__(self, id: bool, name: str):
-        super().__init__(CommeoDeviceCommand.SETLABEL, [(ParameterType.INT, id), (ParameterType.STRING, name)])
+        super().__init__(CommeoDeviceCommand.SETLABEL, [(ParameterType.INT, id), (ParameterType.STRING, Util.checkLabel(name))])
 
 
 class DeviceSetType(GatewayCommand):
@@ -59,7 +59,7 @@ class DeviceDelete(GatewayCommand):
 class DeviceWriteManual(GatewayCommand):
     def __init__(self, id: int, adress: int, name: str, type: DeviceType):
         super().__init__(CommeoDeviceCommand.WRITEMANUAL,
-                         [(ParameterType.INT, id), (ParameterType.INT, adress), (ParameterType.STRING, name),
+                         [(ParameterType.INT, id), (ParameterType.INT, adress), (ParameterType.STRING, Util.checkLabel(name)),
                           (ParameterType.INT, type.value)])
 
 
@@ -99,7 +99,7 @@ class DeviceGetInfoResponse(MethodResponse):
         super().__init__(name, parameters)
         self.name = parameters[0][1] if parameters[0][1] else "None"
         self.rfAddress = parameters[2][1]
-        self.deviceType = DeviceType(int(parameters[3][1])) if int(parameters[3][1]) else DeviceType(0)
+        self.deviceType = Util.toEnum(DeviceType, parameters[3][1], DeviceType.UNKNOWN)
         self.state = DeviceState(int(parameters[4][1]))
 
 
@@ -107,7 +107,7 @@ class DeviceGetValuesResponse(MethodResponse):
     def __init__(self, name, parameters):
         super().__init__(name, parameters)
         self.name = parameters[0][1] if parameters[0][1] else ""
-        self.movementState = MovementState(int(parameters[2][1])) if int(parameters[2][1]) else MovementState(0)
+        self.movementState = Util.toEnum(MovementState, parameters[2][1], MovementState.UNKOWN)
         self.value = Util.valueToPercentage(int(parameters[3][1]))
         self.targetValue = Util.valueToPercentage(int(parameters[4][1]))
 
@@ -123,7 +123,7 @@ class DeviceGetValuesResponse(MethodResponse):
         self.rainAlarm = bArr[8]
         self.freezingAlarm = bArr[9]
 
-        self.dayMode = DayMode(int(parameters[6][1]))
+        self.dayMode = Util.toEnum(DayMode, parameters[6][1], DayMode.UNKOWN)
 
 
 class DeviceSetFunctionResponse(MethodResponse):

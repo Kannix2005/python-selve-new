@@ -10,7 +10,7 @@ class GroupWrite(GatewayCommand):
     def __init__(self, id: int, actorIds: dict, name: str):
         super().__init__(CommeoGroupCommand.WRITE,
                          [(ParameterType.INT, id), (ParameterType.BASE64, Util.multimask(actorIds)),
-                          (ParameterType.STRING, name)])
+                          (ParameterType.STRING, Util.checkLabel(name))])
 
 
 class GroupGetIds(GatewayCommand):

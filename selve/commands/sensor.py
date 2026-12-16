@@ -32,7 +32,7 @@ class SensorGetValues(GatewayCommand):
 
 class SensorSetLabel(GatewayCommand):
     def __init__(self, id: bool, name: str):
-        super().__init__(CommeoSensorCommand.SETLABEL, [(ParameterType.INT, id), (ParameterType.STRING, name)])
+        super().__init__(CommeoSensorCommand.SETLABEL, [(ParameterType.INT, id), (ParameterType.STRING, Util.checkLabel(name))])
 
 
 class SensorDelete(GatewayCommand):
@@ -43,7 +43,7 @@ class SensorDelete(GatewayCommand):
 class SensorWriteManual(GatewayCommand):
     def __init__(self, id: int, adress: int, name: str):
         super().__init__(CommeoSensorCommand.WRITEMANUAL,
-                         [(ParameterType.INT, id), (ParameterType.INT, adress), (ParameterType.STRING, name)])
+                         [(ParameterType.INT, id), (ParameterType.INT, adress), (ParameterType.STRING, Util.checkLabel(name))])
 
 
 class SensorTeachStartResponse(MethodResponse):
@@ -82,11 +82,11 @@ class SensorGetInfoResponse(MethodResponse):
 class SensorGetValuesResponse(MethodResponse):
     def __init__(self, name, parameters):
         super().__init__(name, parameters)
-        self.windDigital = windDigital(int(parameters[1][1]))
-        self.rainDigital = rainDigital(int(parameters[2][1]))
-        self.tempDigital = tempDigital(int(parameters[3][1]))
-        self.lightDigital = lightDigital(int(parameters[4][1]))
-        self.sensorState = SensorState(int(parameters[5][1]))
+        self.windDigital = Util.toEnum(windDigital, parameters[1][1], windDigital.NONE)
+        self.rainDigital = Util.toEnum(rainDigital, parameters[2][1], rainDigital.NONE)
+        self.tempDigital = Util.toEnum(tempDigital, parameters[3][1], tempDigital.NONE)
+        self.lightDigital = Util.toEnum(lightDigital, parameters[4][1], lightDigital.NONE)
+        self.sensorState = Util.toEnum(SensorState, parameters[5][1], SensorState.INVALID)
         self.tempAnalog = int(parameters[6][1])
         self.windAnalog = int(parameters[7][1])
         self.sun1Analog = int(parameters[8][1])

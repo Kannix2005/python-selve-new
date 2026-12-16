@@ -67,13 +67,14 @@ class TestSelveSenderCommandsExtended(unittest.TestCase):
         """Test SenderTeachResultResponse creation and properties."""
         parameters = [
             (ParameterType.STRING, "Test"),   # name
-            (ParameterType.INT, 1),           # teachState & timeLeft
+            (ParameterType.INT, 1),           # teachState
+            (ParameterType.INT, 45),          # timeLeft
             (ParameterType.INT, 123),         # senderId
             (ParameterType.INT, 1),           # senderEvent
         ]
         response = SenderTeachResultResponse("test", parameters)
         self.assertEqual(response.teachState, TeachState.RUN)
-        self.assertEqual(response.timeLeft, 1)
+        self.assertEqual(response.timeLeft, 45)
         self.assertEqual(response.senderId, 123)
         self.assertEqual(response.senderEvent, senderEvents.DRIVEUP)
 

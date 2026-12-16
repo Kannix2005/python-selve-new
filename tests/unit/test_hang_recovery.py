@@ -68,7 +68,7 @@ class TestUnknownPositionSentinel:
         assert Util.valueToPercentage(0) == 0
         assert Util.valueToPercentage(65535) == 100
         # A commanded 50% is 32767, not the 32768 sentinel
-        assert Util.valueToPercentage(Util.percentageToValue(50)) == 49
+        assert Util.valueToPercentage(Util.percentageToValue(50)) == 50
 
     def test_get_values_response_keeps_last_known_position(self):
         s = _make_selve()

@@ -26,7 +26,7 @@ class SenderGetValues(GatewayCommand):
         
 class SenderSetLabel(GatewayCommand):
     def __init__(self, id: int, name: str):
-        super().__init__(CommeoSenderCommand.SETLABEL, [(ParameterType.INT, id), (ParameterType.STRING, name)])
+        super().__init__(CommeoSenderCommand.SETLABEL, [(ParameterType.INT, id), (ParameterType.STRING, Util.checkLabel(name))])
         
 class SenderDelete(GatewayCommand):
     def __init__(self, id: int):
@@ -34,7 +34,7 @@ class SenderDelete(GatewayCommand):
         
 class SenderWriteManual(GatewayCommand):
     def __init__(self, id: int, adress: int, channel: int, resetCount: int, name: str):
-        super().__init__(CommeoSenderCommand.WRITEMANUAL, [(ParameterType.INT, id), (ParameterType.INT, adress), (ParameterType.INT, channel), (ParameterType.INT, resetCount), (ParameterType.STRING, name)])
+        super().__init__(CommeoSenderCommand.WRITEMANUAL, [(ParameterType.INT, id), (ParameterType.INT, adress), (ParameterType.INT, channel), (ParameterType.INT, resetCount), (ParameterType.STRING, Util.checkLabel(name))])
 
 
 
@@ -54,9 +54,9 @@ class SenderTeachResultResponse(MethodResponse):
         super().__init__(name, parameters)
         self.name = str(parameters[0][1])
         self.teachState = TeachState(int(parameters[1][1]))
-        self.timeLeft = int(parameters[1][1])
-        self.senderId = int(parameters[2][1])
-        self.senderEvent = senderEvents(int(parameters[3][1]))
+        self.timeLeft = int(parameters[2][1])
+        self.senderId = int(parameters[3][1])
+        self.senderEvent = Util.toEnum(senderEvents, parameters[4][1], senderEvents.UNKNOWN)
 
 class SenderGetIdsResponse(MethodResponse):
     def __init__(self, name, parameters):
@@ -74,7 +74,7 @@ class SenderGetInfoResponse(MethodResponse):
 class SenderGetValuesResponse(MethodResponse):
     def __init__(self, name, parameters):
         super().__init__(name, parameters)
-        self.lastEvent = senderEvents(int(parameters[1][1]))
+        self.lastEvent = Util.toEnum(senderEvents, parameters[1][1], senderEvents.UNKNOWN)
 
 class SenderSetLabelResponse(MethodResponse):
     def __init__(self, name, parameters):

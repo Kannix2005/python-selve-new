@@ -25,8 +25,8 @@ class TestUtil(unittest.TestCase):
         # Test for IDs 0, 2, and 5
         self.assertEqual(Util.multimask({0: True, 2: True, 5: True}), "JQAAAAAAAAA=")  # Base64 für die komplette 64-bit Maske
         
-        # Test with some IDs being False - Beachte: Die aktuelle Implementierung ignoriert False-Werte nicht
-        self.assertEqual(Util.multimask({0: True, 1: False, 2: True}), "BwAAAAAAAAA=")  # Base64 für die komplette 64-bit Maske
+        # False values must not set a bit
+        self.assertEqual(Util.multimask({0: True, 1: False, 2: True}), "BQAAAAAAAAA=")  # Base64 für die komplette 64-bit Maske
     
     def test_b64bytes_to_bitlist(self):
         """Test converting base64 encoded bytes to a list of bits."""

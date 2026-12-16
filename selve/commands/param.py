@@ -14,9 +14,9 @@ class ParamGetForward(GatewayCommand):
 class ParamSetEvent(GatewayCommand):
     def __init__(self, EventDevice: bool, EventSensor: bool, EventSender: bool, Logging: bool, EventDuty: bool):
         super().__init__(CommeoParamCommand.SETEVENT,
-                         [(ParameterType.INT, EventDevice), (ParameterType.INT, EventSensor),
-                          (ParameterType.INT, EventSender), (ParameterType.INT, Logging),
-                          (ParameterType.INT, EventDuty)])
+                         [(ParameterType.INT, 1 if EventDevice else 0), (ParameterType.INT, 1 if EventSensor else 0),
+                          (ParameterType.INT, 1 if EventSender else 0), (ParameterType.INT, 1 if Logging else 0),
+                          (ParameterType.INT, 1 if EventDuty else 0)])
 
 
 class ParamGetEvent(GatewayCommand):

@@ -24,7 +24,7 @@ class SenSimSetConfig(GatewayCommand):
 
 class SenSimSetLabel(GatewayCommand):
     def __init__(self, id: bool, name: str):
-        super().__init__(CommeoSenSimCommand.SETLABEL, [(ParameterType.INT, id), (ParameterType.STRING, name)])
+        super().__init__(CommeoSenSimCommand.SETLABEL, [(ParameterType.INT, id), (ParameterType.STRING, Util.checkLabel(name))])
 
 
 class SenSimSetValues(GatewayCommand):
@@ -73,12 +73,12 @@ class SenSimFactory(GatewayCommand):
 
 class SenSimDrive(GatewayCommand):
     def __init__(self, id: int, command: SenSimCommandType):
-        super().__init__(CommeoSenSimCommand.DRIVE, [(ParameterType.INT, id), (ParameterType.INT, command)])
+        super().__init__(CommeoSenSimCommand.DRIVE, [(ParameterType.INT, id), (ParameterType.INT, getattr(command, 'value', command))])
 
 
 class SenSimSetTest(GatewayCommand):
     def __init__(self, id: int, testMode: int):
-        super().__init__(CommeoSenSimCommand.SETTEST, [(ParameterType.INT, id), (ParameterType.INT, testMode)])
+        super().__init__(CommeoSenSimCommand.SETTEST, [(ParameterType.INT, id), (ParameterType.INT, 1 if testMode else 0)])
 
 
 class SenSimGetTest(GatewayCommand):
@@ -128,10 +128,10 @@ class SenSimGetValuesResponse(MethodResponse):
     def __init__(self, name, parameters):
         super().__init__(name, parameters)
         self.sensorState = None
-        self.windDigital = windDigital(int(parameters[1][1]))
-        self.rainDigital = rainDigital(int(parameters[2][1]))
-        self.tempDigital = tempDigital(int(parameters[3][1]))
-        self.lightDigital = lightDigital(int(parameters[4][1]))
+        self.windDigital = Util.toEnum(windDigital, parameters[1][1], windDigital.NONE)
+        self.rainDigital = Util.toEnum(rainDigital, parameters[2][1], rainDigital.NONE)
+        self.tempDigital = Util.toEnum(tempDigital, parameters[3][1], tempDigital.NONE)
+        self.lightDigital = Util.toEnum(lightDigital, parameters[4][1], lightDigital.NONE)
         self.tempAnalog = int(parameters[5][1])
         self.windAnalog = int(parameters[6][1])
         self.sun1Analog = int(parameters[7][1])

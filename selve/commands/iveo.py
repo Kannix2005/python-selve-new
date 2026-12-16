@@ -7,9 +7,9 @@ class IveoFactory(GatewayCommand):
 
 
 class IveoSetConfig(GatewayCommand):
-    def __init__(self, id: int, activity: int, type: DeviceType):
+    def __init__(self, id: int, activity: bool, type: DeviceType):
         super().__init__(IveoCommand.SETCONFIG,
-                         [(ParameterType.INT, id), (ParameterType.INT, activity), (ParameterType.INT, type.value)])
+                         [(ParameterType.INT, id), (ParameterType.INT, 1 if activity else 0), (ParameterType.INT, type.value)])
 
 
 class IveoGetConfig(GatewayCommand):
@@ -34,7 +34,7 @@ class IveoGetRepeater(GatewayCommand):
 
 class IveoSetLabel(GatewayCommand):
     def __init__(self, id: bool, name: str):
-        super().__init__(IveoCommand.SETLABEL, [(ParameterType.INT, id), (ParameterType.STRING, name)])
+        super().__init__(IveoCommand.SETLABEL, [(ParameterType.INT, id), (ParameterType.STRING, Util.checkLabel(name))])
 
 
 class IveoTeach(GatewayCommand):
@@ -80,8 +80,8 @@ class IveoGetConfigResponse(MethodResponse):
     def __init__(self, name, parameters):
         super().__init__(name, parameters)
         self.name = parameters[0][1]
-        self.activity = parameters[2][1]
-        self.deviceType = DeviceType(int(parameters[3][1]))
+        self.activity = Util.toBool(parameters[2][1])
+        self.deviceType = Util.toEnum(DeviceType, parameters[3][1], DeviceType.UNKNOWN)
 
 
 class IveoGetIdsResponse(MethodResponse):

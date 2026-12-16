@@ -2,7 +2,6 @@ import pytest
 import logging
 import sys
 import asyncio
-import nest_asyncio
 from unittest.mock import MagicMock, AsyncMock, patch
 
 # Stub out serialx before any selve import so the protobuf/aioesphomeapi
@@ -16,11 +15,6 @@ _serialx_mock.open_serial_connection = AsyncMock(
 sys.modules.setdefault("serialx", _serialx_mock)
 sys.modules.setdefault("serialx.platforms", MagicMock())
 sys.modules.setdefault("serialx.platforms.serial_esphome", MagicMock())
-
-# Ermöglicht das Ausführen von async-Funktionen in einem bereits laufenden Event-Loop
-# Dies ist wichtig für die Integration-Tests
-nest_asyncio.apply()
-
 
 @pytest.fixture(scope='session')
 def event_loop():

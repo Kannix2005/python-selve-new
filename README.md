@@ -2,7 +2,7 @@
 
 [![PyPI version](https://badge.fury.io/py/python-selve-new.svg)](https://pypi.org/project/python-selve-new/)
 [![License: GPL v2+](https://img.shields.io/badge/License-GPL%20v2%2B-blue.svg)](https://www.gnu.org/licenses/gpl-2.0)
-[![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 
 Python library for interfacing with Selve devices (roller shutters, awnings, blinds) via the USB-RF Gateway. This is a complete rewrite of the original library with improved async support, comprehensive testing, and production-ready stability.
 
@@ -27,7 +27,7 @@ The library features full async/await support, automatic device discovery, event
 - **Error Handling**: Robust error recovery and connection management
 - **Comprehensive API**: Full coverage of Selve protocol commands
 - **Type Safety**: Fully typed for better IDE support and fewer errors
-- **Well Tested**: 350+ unit and integration tests for production stability
+- **Well Tested**: extensive unit and integration test suite
 
 ### Supported Device Types
 
@@ -51,104 +51,74 @@ pip install python-selve-new
 
 ```python
 import asyncio
-from selve import Selve
+from selve import Selve, SelveTypes
 
 async def main():
-    # Initialize and discover devices
-    gateway = Selve()
-    await gateway.setup()
-    
-    # Get all devices
-    devices = gateway.discover_devices()
-    print(f"Found {len(devices)} devices")
-    
-    # Control a device
-    device = gateway.device(0)  # Get device by ID
-    await device.open()         # Fully open
-    await asyncio.sleep(5)
-    await device.set_position(50)  # Move to 50%
-    await asyncio.sleep(5)
-    await device.close()        # Fully close
-    
-    # Cleanup
-    await gateway.stopWorker()
+    # Find the gateway, connect and read all known devices
+    gateway = Selve(port="/dev/ttyUSB0")  # port=None searches all serial ports
+    await gateway.setup(discover=True)
+
+    for device in gateway.devices[SelveTypes.DEVICE.value].values():
+        print(device.id, device.name, device.state, device.value)
+
+    cover = gateway.getDevice(0, SelveTypes.DEVICE)
+    if cover is not None:
+        await gateway.moveDeviceDown(cover)
+        await asyncio.sleep(5)
+        await gateway.stopDevice(cover)
+
+    # Stop all tasks and close the port
+    await gateway.stopGateway()
 
 asyncio.run(main())
 ```
 
-### Advanced Usage
+### State Changes and Events
 
 ```python
-import asyncio
-from selve import Selve
+def on_change(device):
+    """Called when a device changed; None means "refresh everything"."""
+    if device is not None:
+        print(device.id, device.state, device.value)
 
-async def on_state_change(device):
-    """Callback when device state changes"""
-    print(f"Device {device.id} changed to position {device.target_value}")
+def on_event(event):
+    """Called for every gateway event (device, sensor, sender, log, duty cycle)."""
+    print(type(event).__name__)
 
-async def main():
-    # Initialize with specific port
-    gateway = Selve(port="/dev/ttyUSB0")
-    await gateway.setup()
-    
-    # Register callback for state changes
-    gateway.register_callback(on_state_change)
-    
-    # Discover all device types
-    devices = gateway.discover_devices()
-    groups = gateway.discover_groups()
-    sensors = gateway.discover_sensors()
-    
-    print(f"Devices: {len(devices)}")
-    print(f"Groups: {len(groups)}")
-    print(f"Sensors: {len(sensors)}")
-    
-    # Control a group of devices
-    if groups:
-        group = gateway.group(0)
-        await group.set_position(75)
-    
-    # Read sensor values
-    for sensor in sensors:
-        print(f"Sensor {sensor.id}: {sensor.value}")
-    
-    # Keep running to receive events
-    try:
-        await asyncio.sleep(3600)  # Run for 1 hour
-    finally:
-        await gateway.stopWorker()
-
-asyncio.run(main())
+gateway.register_callback(on_change)
+gateway.register_event_callback(on_event)
 ```
 
 ### Device Control Methods
 
+Positions are percentages: 0 = open, 100 = closed.
+
 ```python
-# Position control
-await device.open()              # Fully open (0%)
-await device.close()             # Fully close (100%)
-await device.stop()              # Stop movement
-await device.set_position(50)    # Move to 50%
+await gateway.moveDeviceUp(device)
+await gateway.moveDeviceDown(device)
+await gateway.stopDevice(device)
+await gateway.moveDevicePos1(device)          # stored intermediate positions
+await gateway.moveDevicePos2(device)
+await gateway.moveDevicePos(device, 50)       # Commeo only
+await gateway.moveDeviceStepUp(device, 10)    # Commeo only, degrees
+await gateway.moveDeviceStepDown(device, 10)
 
-# State queries
-position = device.target_value   # Current target position
-state = device.state            # Current state (IDLE, MOVING, etc.)
-
-# Device info
-name = device.name              # Device name
-device_type = device.type       # Device type
+group = gateway.getDevice(0, SelveTypes.GROUP)
+await gateway.moveGroupUp(group)
+await gateway.moveGroupDown(group)
+await gateway.stopGroup(group)
 ```
 
 ### Gateway & Firmware Methods
 
 ```python
 # Firmware
-version = await controller.firmwareGetVersion()  # Gateway firmware version
+version = await gateway.firmwareGetVersion()  # Gateway firmware version
 
 # Gateway parameters
-await controller.setDuty(mode)         # Set duty cycle mode
-await controller.setRF(addr)           # Set RF base address
-temp = await controller.getTemperature() # Internal gateway temperature
+await gateway.setDuty(mode)         # Set duty cycle mode
+await gateway.setRF(netAddress, resetCount)  # Set RF network address and reset count
+temp = await gateway.getTemperature() # Internal gateway temperature
 ```
 
 ## Home Assistant Integration
@@ -166,12 +136,8 @@ This library is used by the [homeassistant-selve](https://github.com/Kannix2005/
 To use in Home Assistant, install the custom integration:
 
 1. Install via HACS (recommended) or manually copy the integration
-2. Add to configuration.yaml:
-   ```yaml
-   selve:
-     port: /dev/ttyUSB0  # or auto-detect
-   ```
-3. Restart Home Assistant
+2. Restart Home Assistant
+3. Add the integration "Selve NG" under Settings > Devices & services and select the serial port
 4. Devices appear as cover entities
 
 See [homeassistant-selve](https://github.com/Kannix2005/homeassistant-selve) for full documentation.
@@ -181,8 +147,9 @@ See [homeassistant-selve](https://github.com/Kannix2005/homeassistant-selve) for
 ### Running Tests
 
 ```bash
-# Install development dependencies
-pip install -e ".[dev]"
+# Install the package and test dependencies
+pip install -e .
+pip install pytest pytest-asyncio pytest-cov pytest-timeout
 
 # Run all tests
 pytest
@@ -210,15 +177,15 @@ selve/
 └── util/                # Utilities and protocol handling
 
 tests/
-├── unit/                # Unit tests (337 tests)
-└── integration/         # Integration tests (24 tests)
+├── unit/                # Unit tests
+└── integration/         # Integration tests
 ```
 
 ## Requirements
 
-- Python 3.9 or higher
-- pyserial >= 3.4
-- untangle >= 1.1.1
+- Python 3.10 or higher
+- serialx
+- untangle
 
 ## License
 
