@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [2.6.0] - 2026-12-16
+## [2.6.0] - 2026-12-17
 
 Result of a full code review, checked against the official Selve XML specification 2.0.2. Every fix below has a regression test.
 
