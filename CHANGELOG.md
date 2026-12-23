@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [2.6.1] - unreleased
+## [2.6.1] - 2026-12-23
 
 Result of a second code review. Every fix below has a regression test that failed before; they run against a simulated gateway.
 
