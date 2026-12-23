@@ -12,6 +12,7 @@ _IDLE_TIMEOUT = 60.0
 # The gateway protocol uses XML-RPC framing. Every message ends with one of
 # these two tags; there are no other root-level closing tags in the protocol.
 _END_TAGS = (b"</methodResponse>", b"</methodCall>")
+_START_TAGS = (b"<methodResponse", b"<methodCall")
 
 
 def _extract_messages(buffer: bytes) -> tuple:
@@ -31,7 +32,9 @@ def _extract_messages(buffer: bytes) -> tuple:
                     earliest_end = end
         if earliest_end is None:
             break
-        msg = buffer[:earliest_end].decode(errors="ignore").strip()
+        # Skip a truncated message in front of this one, both would be lost.
+        start = max(buffer.rfind(tag, 0, earliest_end) for tag in _START_TAGS)
+        msg = buffer[max(start, 0):earliest_end].decode(errors="ignore").strip()
         buffer = buffer[earliest_end:]
         if msg:
             messages.append(msg)
@@ -87,15 +90,18 @@ class SerialTransport:
             self._logger.info("Serial: %s opened", self._port)
 
     async def close(self) -> None:
-        self._logger.info("Serial: closing %s", self._port)
-        try:
-            if self._writer and not self._writer.is_closing():
-                self._writer.close()
-                await self._writer.wait_closed()
-        except Exception:
-            self._logger.debug("Serial close failed", exc_info=True)
-        self._reader = None
-        self._writer = None
+        # The lock keeps a concurrent ensure_open() from opening a new handle
+        # that would be dropped (and leaked) below.
+        async with self._open_lock:
+            self._logger.info("Serial: closing %s", self._port)
+            try:
+                if self._writer and not self._writer.is_closing():
+                    self._writer.close()
+                    await self._writer.wait_closed()
+            except Exception:
+                self._logger.debug("Serial close failed", exc_info=True)
+            self._reader = None
+            self._writer = None
         self._logger.info("Serial: %s closed", self._port)
 
     async def start_reader(self, rx_queue: asyncio.Queue) -> None:
@@ -103,7 +109,7 @@ class SerialTransport:
         await self.ensure_open()
         self._rx_queue = rx_queue
         if self._reader_task and not self._reader_task.done():
-            self._logger.info("Serial: reader task already running")
+            self._logger.debug("Serial: reader task already running")
             return
         self._logger.info("Serial: starting reader task")
         self._reader_task = asyncio.create_task(
@@ -173,7 +179,10 @@ class SerialTransport:
                     await self._rx_queue.put(msg)
 
     async def write(self, payload: bytes) -> None:
-        await self.ensure_open()
+        # Nothing is awaited in front of the write while the port is open: the
+        # caller has just checked that the command is still wanted.
+        if not self.is_open:
+            await self.ensure_open()
         try:
             self._writer.write(payload)
             await self._writer.drain()

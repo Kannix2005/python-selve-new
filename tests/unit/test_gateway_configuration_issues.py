@@ -182,6 +182,7 @@ class TestGatewayConfigurationIssues:
         """Test sending device commands when gateway is not properly configured."""
         # Mock the serial interface to simulate a disconnected gateway
         self.selve._serial = None
+        self.selve.executeCommand.return_value = False
         
         # Attempt to move a device
         result = await self.selve.moveDeviceUp(self.device)
@@ -311,7 +312,7 @@ class TestGatewayConfigurationIssues:
         failed_response.result = False
         
         # Configure the mock to return the failed response
-        self.selve.executeCommandSyncWithResponse.return_value = failed_response
+        self.selve.executeCommandSyncWithResponse.return_value = False
         
         # Replace executeCommand with executeCommandSyncWithResponse for this test
         original_execute = self.selve.executeCommand

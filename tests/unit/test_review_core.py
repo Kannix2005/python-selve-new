@@ -145,7 +145,7 @@ async def test_group_drive_is_not_repeated_after_stop(gw, reply):
 
 
 async def test_group_drive_without_reply_is_repeated_if_nothing_newer(gw):
-    FakeTransport.fault = {"command.group"}
+    FakeTransport.silent = {"command.group"}
     await gw.moveGroupDown(_group())
     assert _drives("command.group") == ["DOWN", "DOWN"]
 
@@ -446,7 +446,7 @@ async def test_second_stop_does_not_wait_either(gw, monkeypatch):
 
 
 async def test_drive_of_another_cover_does_not_suppress_the_group_repeat(gw):
-    FakeTransport.fault = {"command.group"}
+    FakeTransport.silent = {"command.group"}
     group = _group()  # member: 3
     gw.addOrUpdateDevice(group, SelveTypes.GROUP)
     down = asyncio.create_task(gw.moveGroupDown(group))

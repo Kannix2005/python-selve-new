@@ -43,7 +43,7 @@ class ParamSetForwardResponse(MethodResponse):
 class ParamGetForwardResponse(MethodResponse):
     def __init__(self, name, parameters):
         super().__init__(name, parameters)
-        self.forwarding = Forwarding(int(parameters[0][1]))
+        self.forwarding = Util.toEnum(Forwarding, parameters[0][1], None)
 
 
 class ParamSetEventResponse(MethodResponse):
@@ -65,7 +65,7 @@ class ParamGetEventResponse(MethodResponse):
 class ParamGetDutyResponse(MethodResponse):
     def __init__(self, name, parameters):
         super().__init__(name, parameters)
-        self.dutyMode = DutyMode(int(parameters[0][1]))
+        self.dutyMode = Util.toEnum(DutyMode, parameters[0][1], None)
         self.rfTraffic = int(parameters[1][1])
 
 

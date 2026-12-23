@@ -88,7 +88,7 @@ class TestSelveDeviceCommandsExtended(unittest.TestCase):
         # Test with empty name
         parameters[0] = (ParameterType.STRING, "")
         response = DeviceGetInfoResponse("test", parameters)
-        self.assertEqual(response.name, "None")
+        self.assertEqual(response.name, "")
         
         # Test with zero device type
         parameters[3] = (ParameterType.INT, 0)

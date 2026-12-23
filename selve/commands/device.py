@@ -77,7 +77,7 @@ class DeviceScanStopResponse(MethodResponse):
 class DeviceScanResultResponse(MethodResponse):
     def __init__(self, name, parameters):
         super().__init__(name, parameters)
-        self.scanState = ScanState(int(parameters[0][1]))
+        self.scanState = Util.toEnum(ScanState, parameters[0][1], None)
         self.noNewDevices = int(parameters[1][1])
         self.foundIds = [ b for b in Util.true_in_list(Util.b64bytes_to_bitlist(parameters[2][1]))]
 
@@ -97,10 +97,10 @@ class DeviceGetIdsResponse(MethodResponse):
 class DeviceGetInfoResponse(MethodResponse):
     def __init__(self, name, parameters):
         super().__init__(name, parameters)
-        self.name = parameters[0][1] if parameters[0][1] else "None"
+        self.name = parameters[0][1] if parameters[0][1] else ""
         self.rfAddress = parameters[2][1]
         self.deviceType = Util.toEnum(DeviceType, parameters[3][1], DeviceType.UNKNOWN)
-        self.state = DeviceState(int(parameters[4][1]))
+        self.state = Util.toEnum(DeviceState, parameters[4][1], None)
 
 
 class DeviceGetValuesResponse(MethodResponse):

@@ -53,7 +53,7 @@ class SenderTeachResultResponse(MethodResponse):
     def __init__(self, name, parameters):
         super().__init__(name, parameters)
         self.name = str(parameters[0][1])
-        self.teachState = TeachState(int(parameters[1][1]))
+        self.teachState = Util.toEnum(TeachState, parameters[1][1], None)
         self.timeLeft = int(parameters[2][1])
         self.senderId = int(parameters[3][1])
         self.senderEvent = Util.toEnum(senderEvents, parameters[4][1], senderEvents.UNKNOWN)

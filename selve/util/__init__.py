@@ -84,7 +84,7 @@ class LogEventResponse(MethodResponse):
 class DutyCycleResponse(MethodResponse):
     def __init__(self, name, parameters):
         super().__init__(name, parameters)
-        self.mode = DutyMode(int(parameters[0][1]))
+        self.mode = Util.toEnum(DutyMode, parameters[0][1], None)
         self.traffic = int(parameters[1][1])
 
 class SensorEventResponse(MethodResponse):
@@ -121,9 +121,7 @@ class Util():
     def singlemask(self, id):
         #Obtains a base64 encoded to modify just one index
         mask =  64 * [0]
-        #need to transform the position
-        newid = int((int(id) // 8) * 8  + 7 - (int(id) % 8))
-        mask[newid] = 1
+        mask[self._mask_position(id)] = 1
         bitstring = "".join(str(x) for x in mask)
         return base64.b64encode(self.bitstring_to_bytes(bitstring)).decode('utf8')
 
@@ -134,10 +132,17 @@ class Util():
             # {id: flag}: only ids whose flag is truthy are part of the mask
             ids = [k for k, v in ids.items() if v]
         for id in ids:
-            newid = int((int(id) // 8) * 8  + 7 - (int(id) % 8))
-            mask[newid] = 1
+            mask[self._mask_position(id)] = 1
         bitstring = "".join(str(x) for x in mask)
         return base64.b64encode(self.bitstring_to_bytes(bitstring)).decode('utf8')
+
+    @classmethod
+    def _mask_position(self, id):
+        id = int(id)
+        if not 0 <= id <= 63:
+            # -1 would silently address actor 63
+            raise ValueError("Id %d is outside of 0 to 63" % id)
+        return (id // 8) * 8 + 7 - (id % 8)
 
     @classmethod
     def bitstring_to_bytes(self, s):

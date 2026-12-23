@@ -129,6 +129,18 @@ class TestSendIveoCommand:
         assert ok is False
         assert calls == []  # nothing sent while blocked
 
+    @pytest.mark.asyncio
+    async def test_stop_is_sent_although_duty_cycle_counts_as_blocked(self):
+        s = _make_selve()
+        s.iveoRepeat = 3
+        s.iveoRepeatDelay = 0
+        s.sendingBlocked = DutyMode.BLOCKED  # never clears, e.g. a missed event
+        s._await_duty_cycle = AsyncMock(return_value=False)
+        s._executeCommandSyncWithResponse = AsyncMock(return_value=_resp(executed=True))
+        assert await s._send_iveo_command(5, DriveCommandIveo.STOP) is True
+        assert s._executeCommandSyncWithResponse.await_count == 3
+        s._await_duty_cycle.assert_not_awaited()
+
 
 class TestMoveDeviceUsesHelper:
     @pytest.mark.asyncio

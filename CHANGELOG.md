@@ -2,6 +2,59 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.6.1] - unreleased
+
+Result of a second code review. Every fix below has a regression test that failed before; they run against a simulated gateway.
+
+### Fixed - STOP and drives
+- **STOP overtakes everything that is waiting.** Drives wait for an RF slot because they are sent at least 1 s apart. A STOP queued up behind them: with six covers driven at once it went out up to 6 s late. It now takes the next slot; the 1 s gap stays.
+- **A drive that was replaced while it waited is no longer sent.** When the last of six covers was stopped right away, its "UP" still went out seconds later and the cover started moving until the STOP behind it followed. If only some members of a waiting group command were stopped (or driven elsewhere) meanwhile, the remaining ones get the command via `command.groupMan`.
+- **After a write error every command is checked again right before it is written.** Reopening the port can take 5 s and more. A drive that was replaced or stopped meanwhile, or whose caller had already been told that it failed, was still sent; now it is not, and a waiting STOP goes first.
+- **A STOP that cannot be written stays queued and is sent as soon as the link is back**, also if it was requested while the port could not be opened. If the write failed twice, the STOP was lost. The caller still gets `False` after 10 s (or the error of the port). A STOP that could not be sent for 60 s is dropped with a warning: by then the movement it was meant for has ended by itself, and it could only stop one that was started since, e.g. at the wall switch. `stopGateway()` discards waiting STOPs as well.
+- A drive that cannot be written is reported as failed once the second attempt has failed, not only after the reply timeout.
+- The automatic repeat of a failed STOP no longer cancels a newer drive.
+- A drive whose caller gave up or was cancelled is no longer sent later because of a "Radio line is busy" log event.
+- An IVEO STOP is sent even while the duty cycle counts as blocked. It waited up to 5 s and was then dropped.
+- A STOP that failed on air is sent again even if the result of the previous drive arrives late. That result ended the tracking of the STOP.
+- The movement check no longer takes an unanswered value query for "did not move" and re-sends the drive.
+- Unanswered queries of the movement polling no longer pile up in front of other commands.
+
+### Fixed - results and state
+- **Refused commands are reported.** `moveDevice*`, `stopDevice`, `deviceSavePos1/2`, `moveGroup*`, `stopGroup`, `setEvents` and `resetGateway` return `True` (accepted), `False` (refused, fault or no answer) or `None` (not sent, a newer command for the same cover replaced it). They returned `None` in every case, and the cover was shown as moving. The Commeo drives therefore wait for the gateway's reply now.
+- Gateway faults are logged as a warning with text and code, e.g. "Duty Cycle is Reached! (code 14)". They were only visible at debug level, if at all.
+- A fault is an answer: the command is not sent a second time. Only a missing reply is repeated.
+- **Replies are matched by id as well**, and the reply or fault of a command nobody waits for no longer ends up at the next one. A cover could show the name and position of another cover, and a successful `iveoTeach` could be reported as failed.
+- Covers no longer stay "opening"/"closing" when the command result arrives after the movement has ended, which affected mainly members of a group.
+- Device events no longer overwrite `device_type`, only `device_sub_type`. Home Assistant builds the unique id from it.
+- `commandResult()` and `iveoCommandResult()` no longer apply an old result again.
+- `updateSensorValuesAsync()`, `updateSenderValuesAsync()` and `updateSenSimValuesAsync()` have an effect: the replies were dropped.
+- `updateAllDevices()` no longer aborts when one device does not answer.
+- An event callback that raises or unregisters itself no longer keeps the others from being called.
+
+### Fixed - connection
+- **The library reconnects after a longer outage.** The rebuild was tried once, about two minutes after the port had disappeared. If it was not back by then, nothing ever tried again. It is now repeated every 30 s until it works or `stopGateway()` is called.
+- After such an outage, or a failed write, the events are switched on again and the values are read again.
+- After a short outage the port was reopened without a reader: commands went out, all replies were lost.
+- A command arriving while the connection is being rebuilt no longer starts workers on the old queues or opens the port twice.
+- Drives that wait for their RF slot during `stopGateway()` are no longer sent after a later `setup()`.
+- The movement polling survives a port that is gone for a moment. It ended with an error and the cover stayed "opening".
+- `stopGateway()` releases callers whose command is still queued, instead of leaving them waiting for up to 10 s.
+- If the gateway does not switch its events on after discovery, a warning is logged.
+- A truncated message no longer destroys the complete one behind it; closing the port cannot leak a handle that is being opened at the same time.
+
+### Fixed - protocol
+- Sensors and sensor simulations get their name from the gateway.
+- `findFreeId()` also returns the highest id (e.g. 63 for actuators).
+- Unknown enum values are `None` in the remaining responses instead of dropping the whole response (command results, scan and teach state, LED, forwarding, duty cycle, device and gateway state).
+- Ids outside of 0 to 63 raise `ValueError`. -1 addressed actuator 63.
+
+### Added
+- `loadDevice(id, type)` reads a single entry from the gateway, e.g. after teaching or `groupWrite()`, without a full discovery.
+
+### Changed
+- `deviceDelete`, `groupDelete`, `sensorDelete`, `senderDelete`, `iveoFactoryReset` and `senSimFactory` remove the entry from `devices` when they succeed and call the callbacks with `None`. The same applies when `iveoSetType()` deactivates a channel and when a sender reports that it was unpaired at the sender itself (`DELETE` event).
+- Unnamed entries have the name `""` instead of `"None"`.
+
 ## [2.6.0] - 2026-12-17
 
 Result of a full code review, checked against the official Selve XML specification 2.0.2. Every fix below has a regression test.

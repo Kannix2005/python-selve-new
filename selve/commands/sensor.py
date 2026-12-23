@@ -61,7 +61,7 @@ class SensorTeachStopResponse(MethodResponse):
 class SensorTeachResultResponse(MethodResponse):
     def __init__(self, name, parameters):
         super().__init__(name, parameters)
-        self.teachState = TeachState(int(parameters[0][1]))
+        self.teachState = Util.toEnum(TeachState, parameters[0][1], None)
         self.timeLeft = int(parameters[1][1])
         self.foundId = int(parameters[2][1])
 

@@ -77,4 +77,4 @@ class ServiceSetLedResponse(MethodResponse):
 class ServiceGetLedResponse(MethodResponse):
     def __init__(self, name, parameters):
         super().__init__(name, parameters)
-        self.ledmode = LEDMode(int(parameters[0][1]))
+        self.ledmode = Util.toEnum(LEDMode, parameters[0][1], None)

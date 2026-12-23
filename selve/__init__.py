@@ -81,6 +81,26 @@ _DUTY_CYCLE_WAIT = 5.0
 # holds back the next command for an outstanding reply.
 _REPLY_TIMEOUT = 10.0
 _TX_REPLY_WAIT = 5.0
+# The same for queries nobody waits for (e.g. movement polls): one lost reply
+# must not hold up the drives of other covers.
+_TX_UNREAD_WAIT = 0.5
+
+# Pause between two attempts to rebuild a dead link.
+_RECOVERY_RETRY_DELAY = 30.0
+
+# Result of a command the TX loop could not write: unlike a fault this is not
+# an answer of the gateway, so the command may be repeated.
+_NOT_SENT = object()
+# Not written because the situation changed while the port was being opened:
+# the TX loop has to decide again.
+_CHECK_AGAIN = object()
+
+# A STOP that cannot be written stays queued until the link is back, but not
+# longer than this. By then the movement it was meant for has ended by itself,
+# and it could only stop one that was started since, e.g. at the wall switch.
+_STOP_MAX_AGE = 60.0
+# Pause before a STOP that could not be written is tried again.
+_STOP_RETRY_DELAY = 0.5
 
 # Minimum gap between two RF drive transmissions (Commeo device/group commands,
 # IVEO manual/automatic), shared across devices and protocols. Live debug log:
@@ -98,13 +118,48 @@ def _is_rf_drive(command) -> bool:
     return getattr(command, "method_name", None) in _RF_DRIVE_METHODS
 
 
-def _is_stop(command) -> bool:
-    """True for a STOP drive command (device, group, groupMan or IVEO)."""
-    if not _is_rf_drive(command):
-        return False
+def _drive_value(command) -> int:
     # The drive is the 2nd parameter, except for groupMan (no leading id).
     index = 0 if command.method_name == "selve.GW.command.groupMan" else 1
-    return command.parameters[index][1] == DriveCommandCommeo.STOP.value
+    return command.parameters[index][1]
+
+
+def _is_stop(command) -> bool:
+    """True for a STOP drive command (device, group, groupMan or IVEO)."""
+    return _is_rf_drive(command) and _drive_value(command) == DriveCommandCommeo.STOP.value
+
+
+# Commeo "drives" that do not move the cover and so do not replace a drive.
+_NO_MOVEMENT = frozenset({
+    DriveCommandCommeo.SAVEPOS1.value, DriveCommandCommeo.SAVEPOS2.value,
+    DriveCommandCommeo.AUTOON.value, DriveCommandCommeo.AUTOOFF.value,
+})
+
+
+def _moves_cover(command) -> bool:
+    return (command.method_name.startswith("selve.GW.iveo.")
+            or _drive_value(command) not in _NO_MOVEMENT)
+
+
+# Replies whose first int is the id that was asked for (spec 4.7, 4.8, 5.6,
+# 5.7, 6.4, 6.8, 6.13, 7.6, 7.7, 8.1, 11.6).
+_REPLIES_WITH_ID = frozenset({
+    "selve.GW.device.getInfo", "selve.GW.device.getValues",
+    "selve.GW.sensor.getInfo", "selve.GW.sensor.getValues",
+    "selve.GW.sender.getInfo", "selve.GW.sender.getValues",
+    "selve.GW.senSim.getConfig", "selve.GW.senSim.getValues",
+    "selve.GW.senSim.getTest", "selve.GW.group.read",
+    "selve.GW.iveo.getConfig",
+})
+
+
+def _reply_id_matches(command, response) -> bool:
+    """False if the response belongs to the same query for another id."""
+    if getattr(command, "method_name", None) not in _REPLIES_WITH_ID:
+        return True
+    ints = [value for typ, value in getattr(response, "parameters", ())
+            if typ is ParameterType.INT]
+    return not ints or int(ints[0]) == int(command.parameters[0][1])
 
 
 # Never repeated automatically when the reply is missing: the gateway may have
@@ -210,10 +265,16 @@ class Selve:
         # (setup, discover, recovery) — without it a reload landing inside a
         # running recovery reintroduces the very race these guards prevent.
         self._connLock = asyncio.Lock()
+        # Held while workers, queues and transport are started or replaced, so
+        # a command arriving meanwhile does not start workers on old queues.
+        self._startLock = asyncio.Lock()
         # False once the keepalive declared the link dead, True again as soon
         # as any data arrives. Transitions notify callbacks so consumers can
         # re-evaluate availability — nothing else would ever ask.
         self._link_ok = True
+        self._link_up = asyncio.Event()  # mirrors _link_ok for the recovery
+        self._resync_task = None
+        self._resync_due = False  # a write failed, the gateway was unreachable
 
         # Active movement polling tasks keyed by device id
         self._movement_tasks: dict = {}
@@ -229,18 +290,29 @@ class Selve:
         self._commeo_retry_slot = 0.0
         # RF send pacing: slot reserved by the latest caller (keeps drives out
         # of the TX queue until their turn, so other traffic is not held up)
-        # and time of the latest RF write (guard in the TX loop).
+        # and time of the latest RF write (guard in the TX loop). The lock
+        # lets the callers wait for their slot in the order they came.
+        self._rf_turn = asyncio.Lock()
         self._rf_slot = 0.0
         self._rf_last_write = 0.0
-        # Latest RF drive command per actor. An unanswered drive is only
-        # repeated while nothing newer (e.g. a STOP) was requested for any of
-        # its actors.
+        # Latest RF drive command per actor; drives are numbered in the order
+        # they were requested. An unanswered drive is only repeated, and a
+        # waiting one only sent, while nothing newer (e.g. a STOP) was
+        # requested for its actors.
         self._latest_drive: dict = {}
-        # Number of STOPs waiting in the TX queue; the event is set while there
-        # are any, so the TX loop does not sit out the reply timeout of an
-        # earlier command first.
-        self._stops_waiting = 0
+        self._drive_no = 0
+        # STOPs to be sent, ahead of everything in the TX queue. They survive a
+        # replaced queue. The event is set while there are any, so the TX loop
+        # does not sit out a reply timeout or the RF gap of another drive.
+        self._stops: deque = deque()
         self._stop_queued = asyncio.Event()
+        # (command, future) that a STOP overtook in the TX loop
+        self._tx_held = None
+        # Future of the command being written
+        self._tx_future = None
+        # Counts stopGateway() calls: callers waiting since before must not
+        # send anything after a later setup().
+        self._session = 0
         # Latest command number per IVEO actor; repeats of older ones end.
         self._iveo_seq: dict = {}
 
@@ -285,24 +357,30 @@ class Selve:
     async def _probe_port(self, port: str, fromConfigFlow: bool = False) -> bool:
         """Attempt to connect and verify a Selve gateway on the given port."""
         try:
-            await self._build_transport(port)
+            async with self._startLock:
+                await self._build_transport(port)
             ok = await self.pingGateway(fromConfigFlow=fromConfigFlow)
             if ok:
                 try:
                     ver = await self.getVersionG()
                     if hasattr(ver, "name") and ver.name == "selve.GW." + str(CommeoServiceCommand.GETVERSION.value):
                         self._port = port
-                        await self.stopWorker()
+                        async with self._startLock:
+                            await self.stopWorker()
                         return True
                 except Exception as e:
                     self._LOGGER.debug(f"Probe getVersion failed on {port}: {e}")
         except Exception as e:
             self._LOGGER.debug(f"Probe failed on {port}: {e}")
 
-        await self.stopWorker()
-        await self._teardown_transport()
+        await self._shut_down_link()
         return False
-    
+
+    async def _shut_down_link(self):
+        async with self._startLock:
+            await self.stopWorker()
+            await self._teardown_transport()
+
 
     def list_ports(self):
         return _comports()
@@ -326,12 +404,13 @@ class Selve:
         # Never swap the queues under a running worker: a dispatch task still
         # awaiting the old rxQ instance would hang on it forever while the
         # reader feeds the new queue — the frozen-state failure mode.
-        if any(t is not None and not t.done()
-               for t in (self._tx_task, self._dispatch_task, self._keepalive_task)):
-            await self.stopWorker()
+        async with self._startLock:
+            if any(t is not None and not t.done()
+                   for t in (self._tx_task, self._dispatch_task, self._keepalive_task)):
+                await self.stopWorker()
 
-        self.rxQ = asyncio.Queue()
-        self.txQ = asyncio.Queue()
+            self.rxQ = asyncio.Queue()
+            self.txQ = asyncio.Queue()
 
 
         if self._port is not None:
@@ -380,8 +459,7 @@ class Selve:
             try:
                 await self._discover_unlocked()
             except Exception:
-                await self.stopWorker()
-                await self._teardown_transport()
+                await self._shut_down_link()
                 raise
         await self.startWorker()
 
@@ -475,6 +553,10 @@ class Selve:
         if self._link_ok == value:
             return
         self._link_ok = value
+        if value:
+            self._link_up.set()
+        else:
+            self._link_up.clear()
         self._LOGGER.info("(Selve): link %s", "restored" if value else "lost")
         # device=None -> "something global changed, refresh everything"
         self._fire_callbacks(None)
@@ -488,6 +570,12 @@ class Selve:
         workers = (self._tx_task, self._dispatch_task, self._keepalive_task)
         if all(t is not None and not t.done() for t in workers):
             return  # already running
+        async with self._startLock:
+            await self._start_worker_unlocked()
+
+    async def _start_worker_unlocked(self):
+        if self._closing:
+            return
         self._LOGGER.debug("Starting worker")
         self._pauseWorker.clear()
         self._stopThread.clear()
@@ -506,8 +594,10 @@ class Selve:
             await self._transport.start_reader(self.rxQ)
 
         if self._tx_task is None or self._tx_task.done():
-            self._stops_waiting = 0
-            self._stop_queued.clear()
+            if self._stops:
+                self._stop_queued.set()
+            else:
+                self._stop_queued.clear()
             self._tx_task = asyncio.create_task(self._tx_loop())
 
         if self._dispatch_task is None or self._dispatch_task.done():
@@ -524,73 +614,134 @@ class Selve:
     async def _tx_loop(self):
         self._LOGGER.debug("(Selve TX): loop started")
         while not self._stopThread.is_set():
+            command = future = None
+            from_queue = sent = stop = False
             try:
-                item = await self.txQ.get()
-                future = None
-                # Allow legacy queue usage with bare Command
-                if isinstance(item, tuple) and len(item) == 2:
-                    command, future = item
+                if self._stops:
+                    command, future = self._stops.popleft()
+                elif self._tx_held is not None:
+                    command, future = self._tx_held
+                    self._tx_held = None
                 else:
-                    command, future = item, None
+                    item = await self.txQ.get()
+                    from_queue = True
+                    if item is None:
+                        continue  # wake-up call for a STOP
+                    # Allow legacy queue usage with bare Command
+                    if isinstance(item, tuple) and len(item) == 2:
+                        command, future = item
+                    else:
+                        command = item
+                if not self._stops:
+                    self._stop_queued.clear()
 
                 rf = _is_rf_drive(command)
                 stop = rf and _is_stop(command)
-                if stop:
-                    self._stops_waiting = max(0, self._stops_waiting - 1)
-                    if self._stops_waiting == 0:
-                        self._stop_queued.clear()
                 if rf:
                     # Write-time guard: commands may have queued up behind a
                     # slow response and would otherwise go out back to back.
                     wait = self._rf_last_write + RF_SEND_SPACING - time.monotonic()
                     if wait > 0:
-                        await asyncio.sleep(wait)
+                        if stop:
+                            await asyncio.sleep(wait)
+                        elif await self._stop_within(wait):
+                            # The STOP gets this slot, the drive the next one.
+                            self._tx_held = (command, future)
+                            continue
                 if future is not None and future.done():
                     # The caller gave up while this was queued and has
                     # reported a failure (or sent it again) already. A STOP
                     # still goes out: late is harmless, lost is not.
                     if not stop:
                         continue
+                    if time.monotonic() - getattr(command, "requested", time.monotonic()) > _STOP_MAX_AGE:
+                        self._LOGGER.warning(
+                            "STOP could not be sent for %.0fs, dropped", _STOP_MAX_AGE)
+                        continue
                     future = None
-                if future is not None:
-                    # Remember which method this future waits for: matching
-                    # responses by position alone silently mis-assigns every
-                    # later response once a single one is lost or late.
-                    self._pending_futures.append(
-                        (future, getattr(command, "method_name", None))
-                    )
-                await self._sendCommandToGateway(command)
+                if rf:
+                    command = self._still_wanted(command)
+                    if command is None:
+                        self._LOGGER.debug("(Selve TX): drive replaced by a newer one, not sent")
+                        if future is not None:
+                            future.set_result(None)
+                        continue
+                unread = future is None
+                if unread:
+                    # The reply (or fault) must meet its own command, not the
+                    # next one that somebody waits for.
+                    loop = asyncio.get_running_loop()
+                    future = loop.create_future()
+                    loop.call_later(_REPLY_TIMEOUT, self._expire_unread, future)
+                # Remember which command this future waits for: matching
+                # responses by position alone silently mis-assigns every
+                # later response once a single one is lost or late.
+                self._pending_futures.append((future, command))
+                self._tx_future = future
+                outcome = await self._sendCommandToGateway(command)
+                if outcome is _CHECK_AGAIN:
+                    self._discard_pending_future(future)
+                    self._tx_held = (command, None if unread and not future.done() else future)
+                    continue
+                if outcome is _NOT_SENT:
+                    self._discard_pending_future(future)
+                    if stop:
+                        self._stops.appendleft((command, future))
+                        self._stop_queued.set()
+                        stop, future = False, None  # back in the queue
+                        await asyncio.sleep(_STOP_RETRY_DELAY)
+                    elif not future.done():
+                        future.set_result(_NOT_SENT)
+                    continue
+                sent = True
                 if rf:
                     self._rf_last_write = time.monotonic()
 
-                if future is not None:
-                    # Pace transmissions by the response instead of a fixed
-                    # delay: the gateway answers in order, so the next command
-                    # may go out as soon as this one's response has arrived.
-                    # A timeout keeps a lost response from stalling the queue.
-                    await self._wait_for_reply(future)
-                else:
-                    # Fire-and-forget commands still produce a gateway reply;
-                    # keep a small gap so the gateway is not flooded.
-                    await asyncio.sleep(0.05)
+                # Pace transmissions by the response instead of a fixed
+                # delay: the gateway answers in order, so the next command
+                # may go out as soon as this one's response has arrived.
+                # A timeout keeps a lost response from stalling the queue.
+                await self._wait_for_reply(
+                    future, min(_TX_UNREAD_WAIT, _TX_REPLY_WAIT) if unread else _TX_REPLY_WAIT
+                )
             except asyncio.CancelledError:
+                if stop and not sent:
+                    self._stops.appendleft((command, future))  # for the next TX loop
+                elif future is not None and not sent and not future.done():
+                    future.set_result(_NOT_SENT)
                 break
             except Exception as e:
                 self._LOGGER.error("(Selve TX): error %s", str(e))
-                if future is not None and not future.done():
-                    future.set_result(False)
+                if future is not None:
+                    self._discard_pending_future(future)
+                    if not future.done():
+                        future.set_result(_NOT_SENT)
             finally:
-                try:
-                    self.txQ.task_done()
-                except Exception:
-                    pass
+                if from_queue:
+                    try:
+                        self.txQ.task_done()
+                    except Exception:
+                        pass
 
 
-    async def _wait_for_reply(self, future) -> None:
+    async def _stop_within(self, delay: float) -> bool:
+        """Sleep for *delay* seconds, but return True as soon as a STOP waits."""
+        try:
+            await asyncio.wait_for(self._stop_queued.wait(), timeout=delay)
+            return True
+        except asyncio.TimeoutError:
+            return False
+
+    def _expire_unread(self, future) -> None:
+        if not future.done():
+            future.set_result(False)
+            self._discard_pending_future(future)
+
+    async def _wait_for_reply(self, future, timeout: float) -> None:
         """Wait for a reply, but not while a STOP is waiting to be sent."""
         stop = asyncio.ensure_future(self._stop_queued.wait())
         try:
-            await asyncio.wait({future, stop}, timeout=_TX_REPLY_WAIT,
+            await asyncio.wait({future, stop}, timeout=timeout,
                                return_when=asyncio.FIRST_COMPLETED)
         finally:
             stop.cancel()
@@ -629,6 +780,8 @@ class Selve:
                     )
                     if self._ping_failures >= self._keepalive_max_failures:
                         self._ping_failures = 0
+                        if self._recovering:
+                            continue  # the running recovery keeps trying
                         self._LOGGER.error(
                             "(Selve keepalive): link dead — triggering worker/transport recovery"
                         )
@@ -647,42 +800,85 @@ class Selve:
                 self._LOGGER.debug("(Selve keepalive): error %s", e)
 
     async def _recover_from_hang(self):
-        """Full worker+transport rebuild after the keepalive declared the link dead.
+        """Rebuild workers and transport after the keepalive declared the link
+        dead, and keep trying until it works or the instance is closed.
+
+        Nothing else would: consumers skip unavailable entities, so no command
+        that could wake the library up arrives any more.
+        """
+        if self._recovering or self._closing:
+            return
+        self._recovering = True
+        self._set_link_ok(False)
+        restored = False
+        try:
+            while not self._closing and not restored:
+                try:
+                    restored = await self._rebuild_link()
+                except Exception as e:
+                    self._LOGGER.error("(Selve recovery): failed: %s", e)
+                if not restored:
+                    # Data arriving meanwhile (a command may have reopened the
+                    # port) ends the recovery as well.
+                    try:
+                        await asyncio.wait_for(self._link_up.wait(), _RECOVERY_RETRY_DELAY)
+                        restored = True
+                    except asyncio.TimeoutError:
+                        pass
+            if restored:
+                self._LOGGER.info("(Selve recovery): gateway responding again")
+                self._set_link_ok(True)
+        finally:
+            self._recovering = False
+            self._fire_callbacks(None)  # recovery finished: refresh availability
+        if restored:
+            self._start_resync()
+
+    async def _rebuild_link(self) -> bool:
+        """One attempt to rebuild workers and transport; True if the gateway answers.
 
         Fresh queues are essential: a hung dispatch task may still await the
         old rxQ instance; the new dispatch task must read the queue the
         reader actually feeds.
         """
-        if self._recovering or self._closing:
-            return
-        self._recovering = True
+        async with self._connLock, self._startLock:
+            self._LOGGER.warning("(Selve recovery): rebuilding workers and transport")
+            await self.stopWorker()
+            await self._teardown_transport()
+            if self._closing:
+                return False
+            self.rxQ = asyncio.Queue()
+            self.txQ = asyncio.Queue()
+            self._pending_futures.clear()
+            await self._start_worker_unlocked()
+        # Ping outside the lock: it goes through the freshly started
+        # workers and must not block a concurrent setup/reload.
+        if await self._executeCommandSyncWithResponse(ServicePing()) is not False:
+            return True
+        self._LOGGER.error(
+            "(Selve recovery): gateway still not responding after rebuild, "
+            "next attempt in %.0fs", _RECOVERY_RETRY_DELAY,
+        )
+        return False
+
+    def _start_resync(self) -> None:
+        self._resync_due = False
+        if self._resync_task is None or self._resync_task.done():
+            self._resync_task = asyncio.create_task(self._resync())
+
+    async def _resync(self) -> None:
+        """Catch up after an outage: events on again, current values."""
         try:
-            async with self._connLock:
-                self._LOGGER.warning("(Selve recovery): rebuilding workers and transport")
-                await self.stopWorker()
-                await self._teardown_transport()
-                if self._closing:
-                    return
-                self.rxQ = asyncio.Queue()
-                self.txQ = asyncio.Queue()
-                self._pending_futures.clear()
-                await self.startWorker()
-            # Ping outside the lock: it goes through the freshly started
-            # workers and must not block a concurrent setup/reload.
-            resp = await self._executeCommandSyncWithResponse(ServicePing())
-            if resp is not False:
-                self._LOGGER.info("(Selve recovery): gateway responding again")
-                self._set_link_ok(True)
-            else:
-                self._LOGGER.error(
-                    "(Selve recovery): gateway still not responding after rebuild "
-                    "(next keepalive cycle will retry)"
-                )
+            await self._enable_events()
+            await self.updateAllDevices()
         except Exception as e:
-            self._LOGGER.error("(Selve recovery): failed: %s", e)
-        finally:
-            self._recovering = False
-            self._fire_callbacks(None)  # recovery finished: refresh availability
+            self._LOGGER.warning("(Selve recovery): could not read the current values: %s", e)
+
+    async def _enable_events(self) -> None:
+        if not await self.setEvents(1, 1, 1, 1, 1):
+            self._LOGGER.warning(
+                "The gateway did not switch its events on: changes will not be reported"
+            )
 
     async def _dispatch_loop(self):
         self._LOGGER.debug("(Selve RX): dispatcher started")
@@ -701,6 +897,12 @@ class Selve:
                     # A fault is the gateway's reply to a command: resolve the
                     # waiting future with False right away instead of letting
                     # the caller run into its 10s timeout.
+                    command = next((c for f, c in self._pending_futures if not f.done()), None)
+                    self._LOGGER.warning(
+                        "Gateway refused %s: %s (code %s)",
+                        getattr(command, "method_name", None) or "a command",
+                        resp.error_type, resp.message,
+                    )
                     if not self._resolve_next_future(False):
                         self._LOGGER.debug("(Selve RX): error response without pending future -> %s", resp)
                 elif resp not in (False, True, None):
@@ -722,8 +924,9 @@ class Selve:
 
         Without a name (gateway faults carry none) the oldest pending future
         is used. With one, only a future that actually asked for this method
-        is resolved — a late or unsolicited response is dropped instead of
-        being handed to the next unrelated caller.
+        (and this id, if the response carries one) is resolved — a late or
+        unsolicited response is dropped instead of being handed to the next
+        unrelated caller.
         """
         # Drop futures nobody waits for any more (timed out / cancelled).
         while self._pending_futures and self._pending_futures[0][0].done():
@@ -737,10 +940,12 @@ class Selve:
             fut.set_result(result)
             return True
 
-        for idx, (fut, expected) in enumerate(self._pending_futures):
+        for idx, (fut, command) in enumerate(self._pending_futures):
             if fut.done():
                 continue
-            if expected is None or expected == method_name:
+            expected = getattr(command, "method_name", command)
+            if expected is None or (expected == method_name
+                                    and _reply_id_matches(command, result)):
                 del self._pending_futures[idx]
                 if idx:
                     self._LOGGER.debug(
@@ -786,8 +991,15 @@ class Selve:
         self._keepalive_task = None
         if self._closing:
             # Nobody will answer any more: release the waiting callers now.
-            for fut, _ in self._pending_futures:
-                if not fut.done():
+            queued = [*self._stops, self._tx_held]
+            while self.txQ is not None and not self.txQ.empty():
+                queued.append(self.txQ.get_nowait())
+            self._stops.clear()
+            self._tx_held = None
+            waiting = [fut for fut, _ in self._pending_futures]
+            waiting += [item[1] for item in queued if isinstance(item, tuple)]
+            for fut in waiting:
+                if fut is not None and not fut.done():
                     fut.set_result(False)
         self._pending_futures.clear()
         if self._transport:
@@ -806,10 +1018,10 @@ class Selve:
         # collect all the exceptions
         self._LOGGER.debug("Preparing for termination")
         self._closing = True  # keeps a pending keepalive recovery from resurrecting the workers
+        self._session += 1
         await self._cancel_background_tasks()
-        await self.stopWorker()
         # close the serial port, do the cleanup
-        await self._teardown_transport()
+        await self._shut_down_link()
         return True
 
 
@@ -822,8 +1034,7 @@ class Selve:
             *self._commeo_retry_tasks,
             *(task for task, _ in self._commeo_verify_tasks.values()),
         }
-        if self._recover_task is not None:
-            tasks.add(self._recover_task)
+        tasks |= {t for t in (self._recover_task, self._resync_task) if t is not None}
         tasks = {t for t in tasks if not t.done() and t is not asyncio.current_task()}
         for task in tasks:
             task.cancel()
@@ -865,6 +1076,14 @@ class Selve:
             except Exception:
                 self._LOGGER.exception("Error in update callback")
 
+    def _fire_event_callbacks(self, response) -> None:
+        # A copy: a callback may unregister itself.
+        for callback in list(self._eventCallbacks):
+            try:
+                callback(response)
+            except Exception:
+                self._LOGGER.exception("Error in event callback")
+
     def register_event_callback(self, callback: Callable[[], None]) -> None:
         """Register callback, called when other events take place."""
         self._eventCallbacks.add(callback)
@@ -895,31 +1114,57 @@ class Selve:
 
 
     async def _sendCommandToGateway(self, command: Command):
+        """Write a command, after a write error once more on a reopened port.
+
+        Returns _NOT_SENT if it could not be written and _CHECK_AGAIN if it
+        may be outdated: opening the port can take many seconds.
+        """
         commandstr = command.serializeToXML()
         self._LOGGER.debug('Gateway writing: %s', commandstr)
-        try:
-            if self._transport is None:
-                if self._port is None:
-                    raise PortError("No serial port configured")
-                await self._build_transport(self._port)
-
-            await self._transport.write(commandstr)
-
-        except (OSError, IOError) as se:
-            self._LOGGER.info('Serial error, trying to reconnect once... %s', se)
-            await self.recover()
-
+        for last_try in (False, True):
             try:
-                self._LOGGER.debug('Trying again...')
-                if self._transport is None and self._port is not None:
+                if self._transport is None:
+                    if self._port is None:
+                        raise PortError("No serial port configured")
                     await self._build_transport(self._port)
+
+                # The port may have been closed meanwhile: write() alone would
+                # reopen it, but nobody would read the replies.
+                await self._transport.start_reader(self.rxQ)
+                # No await between this check and the write.
+                if self._outdated(command):
+                    return _CHECK_AGAIN
                 await self._transport.write(commandstr)
+                if self._resync_due:
+                    self._start_resync()
+                return None
+
+            except (OSError, IOError) as se:
+                self._resync_due = True
+                error = se
+                if last_try:
+                    break
+                self._LOGGER.info('Serial error, trying to reconnect once... %s', se)
+                try:
+                    await self.recover()
+                except Exception as e:
+                    error = e
+                    break
 
             except Exception as e:
-                self._LOGGER.error("error communicating: %s ; Please restart the integration!", e)
+                error = e
+                break
+        self._LOGGER.error("error communicating: %s ; command not sent", error)
+        return _NOT_SENT
 
-        except Exception as e:
-            self._LOGGER.error("error communicating: %s ; Please restart the integration!", e)
+    def _outdated(self, command) -> bool:
+        """Whether the TX loop has to look at a command again before the write:
+        a STOP goes first, the caller gave up, or a newer drive replaced it."""
+        if _is_stop(command):
+            return False
+        return (bool(self._stops)
+                or (self._tx_future is not None and self._tx_future.done())
+                or (_is_rf_drive(command) and self._still_wanted(command) is not command))
 
     async def processResponse(self, xmlstr):
         """Processes an XML String into a response object. Returns False if something went wrong or the gateway returned an error."""
@@ -962,10 +1207,24 @@ class Selve:
                 return True
             if isinstance(response, CommandResultResponse)\
                     or isinstance(response, IveoResultResponse):
-                #update device values
-                self._handleCommandResult(response)
+                # Only the event reports something new; the reply to a query
+                # repeats an old result.
+                if hasattr(res, 'methodCall'):
+                    self._handleCommandResult(response)
             if isinstance(response, DeviceGetValuesResponse):
                 self.updateCommeoDeviceValuesFromResponse(int(response.parameters[1][1]), response)
+            if isinstance(response, (SensorGetValuesResponse, SenSimGetValuesResponse)):
+                type = (SelveTypes.SENSOR if isinstance(response, SensorGetValuesResponse)
+                        else SelveTypes.SENSIM)
+                device = self.getDevice(int(response.parameters[0][1]), type)
+                if device is not None:
+                    self._apply_sensor_values(device, response)
+                    self.addOrUpdateDevice(device, type)
+            if isinstance(response, SenderGetValuesResponse):
+                device = self.getDevice(int(response.parameters[0][1]), SelveTypes.SENDER)
+                if device is not None:
+                    device.lastEvent = response.lastEvent
+                    self.addOrUpdateDevice(device, SelveTypes.SENDER)
             if isinstance(response, SenderTeachResultResponse) \
                 or isinstance(response, SensorTeachResultResponse)\
                 or isinstance(response, DeviceScanResultResponse):
@@ -1214,27 +1473,80 @@ class Selve:
         # Any other response (unknown)
         return MethodResponse(methodName, flat_params_list)
 
-    async def _await_rf_slot(self, command) -> None:
-        """Hold an RF drive command back until RF_SEND_SPACING after the
-        previous one. Slots are reserved first-come-first-served, so order is
-        kept and nothing is dropped; non-RF commands pass straight through."""
+    def _register_drive(self, command) -> None:
+        """Number an RF drive and note it as the latest one of its actors."""
         if not _is_rf_drive(command):
             return
-        for target in self._drive_targets(command):
-            self._latest_drive[target] = command
-        now = time.monotonic()
-        slot = max(now, self._rf_slot + RF_SEND_SPACING)
-        self._rf_slot = slot
-        if slot > now:
-            self._LOGGER.debug("RF spacing: holding %s for %.2fs",
-                               command.method_name, slot - now)
-            await asyncio.sleep(slot - now)
+        self._drive_no += 1
+        command.drive_no = self._drive_no
+        command.requested = time.monotonic()
+        if _moves_cover(command):
+            for target in self._drive_targets(command):
+                self._latest_drive[target] = command
+
+    def _replaced_targets(self, command) -> set:
+        """The actors of an RF drive that have been given a newer one."""
+        number = getattr(command, "drive_no", None)
+        if number is None:
+            return set()
+        return {t for t in self._drive_targets(command)
+                if getattr(self._latest_drive.get(t), "drive_no", 0) > number}
+
+    def _still_wanted(self, command):
+        """What is left to be sent of a waiting RF drive.
+
+        The command itself, or None if newer commands replaced it for all its
+        covers. If they did for some members of a group, the others get it via
+        groupMan: the group command would start a cover that was just stopped.
+        A STOP is always sent.
+        """
+        if _is_stop(command) or not (replaced := self._replaced_targets(command)):
+            return command
+        left = [i for kind, i in self._drive_targets(command) - replaced if kind == "commeo"]
+        if not left or any(kind == "group" for kind, _ in replaced):
+            return None
+        values = [value for _, value in command.parameters]
+        if command.method_name == "selve.GW.command.group":
+            _, drive, type, param = values
+        else:
+            drive, type, _, param = values
+        rest = CommandGroupMan(DriveCommandCommeo(drive), DeviceCommandType(type), left, param)
+        rest.drive_no = command.drive_no
+        return rest
+
+    async def _await_rf_slot(self, command) -> bool:
+        """Hold an RF drive command back until RF_SEND_SPACING after the
+        previous one, first come, first served; non-RF commands pass straight
+        through. False if a newer command replaced it while it was waiting. A
+        STOP does not wait here, it takes the next slot (see _exchange)."""
+        if not _is_rf_drive(command):
+            return True
+        session = self._session
+        async with self._rf_turn:
+            while not self._closed_since(session):
+                if self._still_wanted(command) is None:
+                    self._LOGGER.debug("RF spacing: %s replaced by a newer drive, not sent",
+                                       command.method_name)
+                    return False
+                wait = self._rf_slot + RF_SEND_SPACING - time.monotonic()
+                if wait <= 0:
+                    self._rf_slot = time.monotonic()
+                    break
+                self._LOGGER.debug("RF spacing: holding %s for %.2fs",
+                                   command.method_name, wait)
+                # Waiting STOPs may have moved the slot far back: look again
+                # now and then whether the drive is still wanted.
+                await asyncio.sleep(min(wait, RF_SEND_SPACING))
+        return True
 
     async def _enqueue(self, command, future) -> None:
-        await self.txQ.put((command, future))
         if _is_stop(command):
-            self._stops_waiting += 1
+            self._stops.append((command, future))
             self._stop_queued.set()
+            if self.txQ is not None:
+                await self.txQ.put(None)  # wake the TX loop up
+        else:
+            await self.txQ.put((command, future))
 
     def _may_resend(self, command) -> bool:
         """Whether a command without a (positive) reply may be sent again."""
@@ -1266,18 +1578,27 @@ class Selve:
         return {("iveo", i) for i in Util.b64_mask_to_list(values[0])}
 
     async def executeCommand(self, command: Command):
+        """Send a command once.
+
+        RF drives wait for the gateway's answer: True = accepted, False =
+        refused, fault or no answer, None = not sent because a newer command
+        for the same cover replaced it. Everything else is fire-and-forget.
+        """
+        if _is_rf_drive(command):
+            self._register_drive(command)
+            return self._drive_result((await self._exchange(command))[1])
         await self.startWorker()
-        await self._await_rf_slot(command)
         if self._closing:
             return
         await self._enqueue(command, None)
 
 
     async def executeCommandSyncWithResponse(self, command: Command, fromConfigFlow=False):
-        await self.startWorker()
-        resp = await self._executeCommandSyncWithResponse(command)
-        if resp is False and self._may_resend(command):
-            resp = await self._executeCommandSyncWithResponse(command)
+        self._register_drive(command)
+        answered, resp = await self._exchange(command)
+        # A fault is an answer: the gateway would only refuse it again.
+        if not answered and self._may_resend(command):
+            _, resp = await self._exchange(command)
         return resp
 
 
@@ -1285,24 +1606,56 @@ class Selve:
         return await self.executeCommandSyncWithResponse(command)
 
     async def _executeCommandSyncWithResponse(self, command: Command):
-        await self.startWorker()
-        await self._await_rf_slot(command)
+        self._register_drive(command)
+        return (await self._exchange(command))[1]
+
+    async def _exchange(self, command: Command):
+        """Send a command and wait for the reply.
+
+        Returns (answered, response). The response is False for a fault or
+        without an answer and None if a newer drive replaced the command.
+        """
         if self._closing:
-            return False
+            return True, False
+        session = self._session
         loop = self.loop or asyncio.get_running_loop()
         future = loop.create_future()
-        await self._enqueue(command, future)
+        if _is_stop(command):
+            # Goes out as soon as the RF gap allows; the drives waiting for
+            # their slot move back by one.
+            self._rf_slot = max(time.monotonic(), self._rf_slot + RF_SEND_SPACING)
+            # Queued first: it is kept even if the port cannot be opened now.
+            await self._enqueue(command, future)
+            try:
+                await self.startWorker()
+            except BaseException:
+                future.cancel()
+                raise
+        else:
+            await self.startWorker()
+            if not await self._await_rf_slot(command):
+                return True, None
+            if self._closed_since(session):
+                return True, False
+            await self._enqueue(command, future)
 
         try:
-            return await asyncio.wait_for(future, timeout=_REPLY_TIMEOUT)
+            resp = await asyncio.wait_for(future, timeout=_REPLY_TIMEOUT)
         except asyncio.TimeoutError:
             if not future.done():
                 future.cancel()
             # Leaving it queued would let a late response be handed to an
             # unrelated caller further down the line.
             self._discard_pending_future(future)
-            return False
+            return False, False
+        return (False, False) if resp is _NOT_SENT else (True, resp)
 
+    def _closed_since(self, session: int) -> bool:
+        return self._closing or session != self._session
+
+    def _drive_result(self, response) -> bool | None:
+        """True = accepted, False = refused or no answer, None = replaced."""
+        return None if response is None else self._executed(response)
 
 
 
@@ -1320,20 +1673,21 @@ class Selve:
 
     async def _discover_unlocked(self):
 
-        await self.stopWorker()
-        # Rebuild transport for a clean connection (avoids stale StreamReader state
-        # left over from _probe_port, which explains why USB-replug was needed).
-        await self._teardown_transport()
-        # Flush any stale messages left in the receive queue from the probe phase
-        # (unsolicited gateway events or responses the cancelled dispatch task never
-        # consumed).  If we don't do this, the dispatch loop matches those old
-        # messages against the new discover() command futures, resolving them with
-        # the wrong response object and causing silent discover failures.
-        self.rxQ = asyncio.Queue()
-        # txQ too: a command queued just before discover() would otherwise be
-        # injected into the middle of the discovery sequence.
-        self.txQ = asyncio.Queue()
-        self._pending_futures.clear()
+        async with self._startLock:
+            await self.stopWorker()
+            # Rebuild transport for a clean connection (avoids stale StreamReader state
+            # left over from _probe_port, which explains why USB-replug was needed).
+            await self._teardown_transport()
+            # Flush any stale messages left in the receive queue from the probe phase
+            # (unsolicited gateway events or responses the cancelled dispatch task never
+            # consumed).  If we don't do this, the dispatch loop matches those old
+            # messages against the new discover() command futures, resolving them with
+            # the wrong response object and causing silent discover failures.
+            self.rxQ = asyncio.Queue()
+            # txQ too: a command queued just before discover() would otherwise be
+            # injected into the middle of the discovery sequence.
+            self.txQ = asyncio.Queue()
+            self._pending_futures.clear()
         await self.setEvents(0,0,0,0,0)
         try:
             if not await self.gatewayReady():
@@ -1345,119 +1699,143 @@ class Selve:
             senderIds: SenderGetIdsResponse = await self._query(SenderGetIds())
             senSimIds: SenSimGetIdsResponse = await self._query(SenSimGetIds())
 
-            for i in iveoIds.ids:
-                config: IveoGetConfigResponse = await self._query(IveoGetConfig(i))
-                device = IveoDevice(i, device_sub_type=config.deviceType)
-                device.name = config.name
-                device.activity = config.activity
-                self.addOrUpdateDevice(device, SelveTypes.IVEO)
-
-            for i in deviceIds.ids:
-                config: DeviceGetInfoResponse = await self._query(DeviceGetInfo(i))
-                device = SelveDevice(i, device_type=SelveTypes.DEVICE, device_sub_type=config.deviceType)
-                device.name = config.name
-                device.device_sub_type = config.deviceType
-                device.rfAdress = config.rfAddress
-                device.infoState = config.state
-                self.addOrUpdateDevice(device, SelveTypes.DEVICE)
-                config: DeviceGetValuesResponse = await self._query(DeviceGetValues(i))
-                device.state = config.movementState
-
-                # None = gateway reported "position unknown" (0x8000): leave it
-                # unknown instead of inventing a definite position at startup.
-                if config.value is None:
-                    device.value = None
-                elif self.reversedStopPosition == 0:
-                    device.value = config.value
-                else:
-                    device.value = 100 - config.value
-
-                if config.targetValue is None:
-                    device.targetValue = None
-                elif self.reversedStopPosition == 0:
-                    device.targetValue = config.targetValue
-                else:
-                    device.targetValue = 100 - config.targetValue
-
-                device.unreachable = config.unreachable
-                device.overload = config.overload
-                device.obstructed = config.obstructed
-                device.alarm = config.alarm
-                device.lostSensor = config.lostSensor
-                device.automaticMode = config.automaticMode
-                device.gatewayNotLearned = config.gatewayNotLearned
-                device.windAlarm = config.windAlarm
-                device.rainAlarm = config.rainAlarm
-                device.freezingAlarm = config.freezingAlarm
-                device.dayMode = config.dayMode
-                self.addOrUpdateDevice(device, SelveTypes.DEVICE)
-
-            for i in groupIds.ids:
-                config: GroupReadResponse = await self._query(GroupRead(i))
-                device = SelveGroup(i)
-                device.device_type = SelveTypes.GROUP
-                device.name = config.groupName
-                device.mask = config.mask
-                self.addOrUpdateDevice(device, SelveTypes.GROUP)
-
-            for i in sensorIds.ids:
-                device = SelveSensor(i)
-                config: SensorGetInfoResponse = await self._query(SensorGetInfo(i))
-                device.rfAdress = config.rfAddress
-                device.device_type = SelveTypes.SENSOR
-                self.addOrUpdateDevice(device, SelveTypes.SENSOR)
-                config: SensorGetValuesResponse = await self._query(SensorGetValues(i))
-                device.windDigital = config.windDigital
-                device.rainDigital = config.rainDigital
-                device.tempDigital = config.tempDigital
-                device.lightDigital = config.lightDigital
-                device.sensorState = config.sensorState
-                device.tempAnalog = config.tempAnalog
-                device.windAnalog = config.windAnalog
-                device.sun1Analog = config.sun1Analog
-                device.dayLightAnalog = config.dayLightAnalog
-                device.sun2Analog = config.sun2Analog
-                device.sun3Analog = config.sun3Analog
-                self.addOrUpdateDevice(device, SelveTypes.SENSOR)
-
-            for i in senderIds.ids:
-                config: SenderGetInfoResponse = await self._query(SenderGetInfo(i))
-                device = SelveSender(i)
-                device.device_type = SelveTypes.SENDER
-                device.name = config.name
-                device.rfAdress = config.rfAddress
-                device.channel = config.rfChannel
-                device.resetCount = config.rfResetCount
-                self.addOrUpdateDevice(device, SelveTypes.SENDER)
-
-            for i in senSimIds.ids:
-                config: SenSimGetConfigResponse = await self._query(SenSimGetConfig(i))
-                device = SelveSenSim(i)
-                device.activity = config.activity
-                device.device_type = SelveTypes.SENSIM
-                self.addOrUpdateDevice(device, SelveTypes.SENSIM)
-                config: SenSimGetValuesResponse = await self._query(SenSimGetValues(i))
-                device.windDigital = config.windDigital
-                device.rainDigital = config.rainDigital
-                device.tempDigital = config.tempDigital
-                device.lightDigital = config.lightDigital
-                device.sensorState = config.sensorState
-                device.tempAnalog = config.tempAnalog
-                device.windAnalog = config.windAnalog
-                device.sun1Analog = config.sun1Analog
-                device.dayLightAnalog = config.dayLightAnalog
-                device.sun2Analog = config.sun2Analog
-                device.sun3Analog = config.sun3Analog
-                self.addOrUpdateDevice(device, SelveTypes.SENSIM)
+            for type, response in (
+                (SelveTypes.IVEO, iveoIds), (SelveTypes.DEVICE, deviceIds),
+                (SelveTypes.GROUP, groupIds), (SelveTypes.SENSOR, sensorIds),
+                (SelveTypes.SENDER, senderIds), (SelveTypes.SENSIM, senSimIds),
+            ):
+                for i in response.ids:
+                    self.addOrUpdateDevice(await self._read_entry(i, type), type)
         except BaseException:
             # Events were switched off above. Switch them back on even if we
             # give up, otherwise the gateway stays silent.
             await self._executeCommandSyncWithResponse(ParamSetEvent(1, 1, 1, 1, 1))
             raise
 
-        await self.setEvents(1,1,1,1,1)
+        await self._enable_events()
         await self.startWorker()
         self.list_devices()
+
+    async def _read_entry(self, id: int, type: SelveTypes):
+        """Read one entry from the gateway; CommunicationError without an answer."""
+        if type is SelveTypes.IVEO:
+            config: IveoGetConfigResponse = await self._query(IveoGetConfig(id))
+            device = IveoDevice(id, device_sub_type=config.deviceType)
+            device.name = config.name
+            device.activity = config.activity
+            known = self.getDevice(id, type)
+            if known is not None:
+                # One-way protocol: only this library knows the position.
+                device.state, device.value = known.state, known.value
+                device.targetValue = known.targetValue
+
+        elif type is SelveTypes.DEVICE:
+            config: DeviceGetInfoResponse = await self._query(DeviceGetInfo(id))
+            device = SelveDevice(id, device_type=SelveTypes.DEVICE, device_sub_type=config.deviceType)
+            device.name = config.name
+            device.rfAdress = config.rfAddress
+            device.infoState = config.state
+            config: DeviceGetValuesResponse = await self._query(DeviceGetValues(id))
+            device.state = config.movementState
+
+            # None = gateway reported "position unknown" (0x8000): leave it
+            # unknown instead of inventing a definite position at startup.
+            if config.value is None:
+                device.value = None
+            elif self.reversedStopPosition == 0:
+                device.value = config.value
+            else:
+                device.value = 100 - config.value
+
+            if config.targetValue is None:
+                device.targetValue = None
+            elif self.reversedStopPosition == 0:
+                device.targetValue = config.targetValue
+            else:
+                device.targetValue = 100 - config.targetValue
+
+            device.unreachable = config.unreachable
+            device.overload = config.overload
+            device.obstructed = config.obstructed
+            device.alarm = config.alarm
+            device.lostSensor = config.lostSensor
+            device.automaticMode = config.automaticMode
+            device.gatewayNotLearned = config.gatewayNotLearned
+            device.windAlarm = config.windAlarm
+            device.rainAlarm = config.rainAlarm
+            device.freezingAlarm = config.freezingAlarm
+            device.dayMode = config.dayMode
+
+        elif type is SelveTypes.GROUP:
+            config: GroupReadResponse = await self._query(GroupRead(id))
+            device = SelveGroup(id)
+            device.name = config.groupName
+            device.mask = config.mask
+
+        elif type is SelveTypes.SENSOR:
+            config: SensorGetInfoResponse = await self._query(SensorGetInfo(id))
+            device = SelveSensor(id)
+            device.name = config.name
+            device.rfAdress = config.rfAddress
+            self._apply_sensor_values(device, await self._query(SensorGetValues(id)))
+
+        elif type is SelveTypes.SENDER:
+            config: SenderGetInfoResponse = await self._query(SenderGetInfo(id))
+            device = SelveSender(id)
+            device.name = config.name
+            device.rfAdress = config.rfAddress
+            device.channel = config.rfChannel
+            device.resetCount = config.rfResetCount
+
+        else:  # SENSIM
+            config: SenSimGetConfigResponse = await self._query(SenSimGetConfig(id))
+            device = SelveSenSim(id)
+            device.name = config.name
+            device.activity = config.activity
+            self._apply_sensor_values(device, await self._query(SenSimGetValues(id)))
+
+        return device
+
+    async def loadDevice(self, id: int, type: SelveTypes):
+        """Read one entry from the gateway and store it like discovery does.
+
+        For entries that were added or changed after discover(). Returns the
+        entry, or None if the gateway does not know it or does not answer.
+        """
+        try:
+            ids = await self._query({
+                SelveTypes.DEVICE: DeviceGetIds, SelveTypes.IVEO: IveoGetIds,
+                SelveTypes.GROUP: GroupGetIds, SelveTypes.SENSOR: SensorGetIds,
+                SelveTypes.SENDER: SenderGetIds, SelveTypes.SENSIM: SenSimGetIds,
+            }[type]())
+            if id not in ids.ids:
+                return None
+            device = await self._read_entry(id, type)
+        except (CommunicationError, PortError, OSError) as e:
+            self._LOGGER.warning("Could not read %s %s: %s", type.value, id, e)
+            return None
+        self.addOrUpdateDevice(device, type)
+        return device
+
+    def _forget_entry(self, id: int, type: SelveTypes) -> None:
+        """Drop an entry the gateway has deleted, and everything still planned
+        for it: the id may be given to another actor."""
+        if type is SelveTypes.DEVICE:
+            self._stop_movement_polling(id)
+            self._cancel_commeo_pending(id)
+        elif type is SelveTypes.IVEO:
+            self._next_iveo_seq(id)
+            self._stop_iveo_travel_timer(id)
+        self.devices[type.value].pop(id, None)
+        self._fire_callbacks(None)
+
+    @staticmethod
+    def _apply_sensor_values(device, response) -> None:
+        """Copy the values of a sensor event or getValues reply."""
+        for name in ("windDigital", "rainDigital", "tempDigital", "lightDigital",
+                     "sensorState", "tempAnalog", "windAnalog", "sun1Analog",
+                     "dayLightAnalog", "sun2Analog", "sun3Analog"):
+            setattr(device, name, getattr(response, name))
 
 
     async def updateAllDevices(self):
@@ -1508,7 +1886,7 @@ class Selve:
         if type is SelveTypes.SENSIM:
             boundary = 7
 
-        while i < boundary:
+        while i <= boundary:  # the boundary is the highest valid id
             if not self.is_id_registered(i, type):
                 return i
             i = i + 1
@@ -1520,7 +1898,7 @@ class Selve:
             else:
                 self._LOGGER.info("Sender found: " + str(response.name) + " - " + str(response.senderId))
             self._LOGGER.info("Time left for teaching: " + str(response.timeLeft) + "s")
-            self._LOGGER.debug("Current teaching state: " + str(response.teachState.name))
+            self._LOGGER.debug("Current teaching state: " + str(getattr(response.teachState, 'name', None)))
             self._LOGGER.info("Last event: " + str(response.senderEvent.name))
 
         if isinstance(response, SensorTeachResultResponse):
@@ -1529,18 +1907,17 @@ class Selve:
             else:
                 self._LOGGER.info("Sensor found: " + str(response.foundId))
             self._LOGGER.info("Time left for teaching: " + str(response.timeLeft) + "s")
-            self._LOGGER.debug("Current teaching state: " + str(response.teachState.name))
+            self._LOGGER.debug("Current teaching state: " + str(getattr(response.teachState, 'name', None)))
 
         if isinstance(response, DeviceScanResultResponse):
             if response.noNewDevices <= 0:
                 self._LOGGER.info("No Senders found yet...")
             else:
                 self._LOGGER.info("Devices found: " + str(response.foundIds))
-            self._LOGGER.debug("Current teaching state: " + str(response.scanState.name))
+            self._LOGGER.debug("Current teaching state: " + str(getattr(response.scanState, 'name', None)))
 
 
-        for callback in self._eventCallbacks:
-            callback(response)
+        self._fire_event_callbacks(response)
 
         if self._event_queue is not None:
             await self._event_queue.put(response)
@@ -1584,7 +1961,7 @@ class Selve:
             device.rainAlarm = response.rainAlarm
             device.freezingAlarm = response.freezingAlarm
             device.dayMode = response.dayMode
-            device.device_type = response.deviceType
+            device.device_sub_type = response.deviceType
 
             self.addOrUpdateDevice(device, SelveTypes.DEVICE)
             self._note_commeo_feedback(device.id, device)
@@ -1598,20 +1975,14 @@ class Selve:
                 sensor = SelveSensor(response.id)
                 self._LOGGER.error("Id not found, creating")
 
-            sensor.windDigital = response.windDigital
-            sensor.rainDigital = response.rainDigital
-            sensor.tempDigital = response.tempDigital
-            sensor.lightDigital = response.lightDigital
-            sensor.sensorState = response.sensorState
-            sensor.tempAnalog = response.tempAnalog
-            sensor.windAnalog = response.windAnalog
-            sensor.sun1Analog = response.sun1Analog
-            sensor.dayLightAnalog = response.dayLightAnalog
-            sensor.sun2Analog = response.sun2Analog
-            sensor.sun3Analog = response.sun3Analog
+            self._apply_sensor_values(sensor, response)
             self.addOrUpdateDevice(sensor, SelveTypes.SENSOR)
 
-        if isinstance(response, SenderEventResponse):
+        if isinstance(response, SenderEventResponse) and response.event is senderEvents.DELETE:
+            # Unpaired at the sender itself (spec 7.1.2): the gateway has
+            # already dropped it.
+            self._forget_entry(response.id, SelveTypes.SENDER)
+        elif isinstance(response, SenderEventResponse):
             if self.is_id_registered(response.id, SelveTypes.SENDER):
                 sender: SelveSender = self.getDevice(response.id, SelveTypes.SENDER)
             else:
@@ -1648,8 +2019,7 @@ class Selve:
             self.utilization = response.traffic
             
 
-        for callback in self._eventCallbacks:
-            callback(response)
+        self._fire_event_callbacks(response)
 
 
     def _handleCommandResult(self, response):
@@ -1687,6 +2057,11 @@ class Selve:
                 elif response.command is DriveCommandCommeo.STEPUP:
                     dev.state = MovementState.UP_ON
                 self.addOrUpdateDevice(dev, SelveTypes.DEVICE)
+                if (dev.state in (MovementState.UP_ON, MovementState.DOWN_ON)
+                        and id not in self._movement_tasks):
+                    # Members of a group are not polled, and a cover that does
+                    # not move reports no change: the state would stay.
+                    self._start_movement_polling(id)
             for position, id in enumerate(response.failedIds):
                 self._cancel_commeo_verify(id)
                 self._schedule_commeo_retry(id, position)
@@ -1737,7 +2112,7 @@ class Selve:
         if hasattr(methodResponse, "name"):
             if methodResponse.name == "selve.GW." + str(CommeoServiceCommand.GETSTATE.value):
                 if hasattr(methodResponse, "parameters"):
-                    status = ServiceState(int(methodResponse.parameters[0][1]))
+                    status = Util.toEnum(ServiceState, methodResponse.parameters[0][1], None)
                     self._LOGGER.debug(f'Gateway state: {status}')
                     self.state = status
                     return status
@@ -1784,18 +2159,21 @@ class Selve:
     async def resetGateway(self):
         command = ServiceReset()
         response: ServiceResetResponse = await self.executeCommandSyncWithResponse(command)
-        if self._executed(response) is not True:
-            self._LOGGER.info("Error: Gateway could not be reset or loads too long")
+        executed = self._executed(response)
+        if not executed:
+            self._LOGGER.warning("Gateway did not accept the reset")
 
         # time.sleep(2)
 
         start_time = time.time()
         while await self.gatewayState() != ServiceState.READY:
             if time.time() - start_time >= 30:
-                self._LOGGER.info("Error: Gateway could not be reset or loads too long")
-                break
+                self._LOGGER.warning("Gateway is not ready 30s after the reset")
+                return executed
             await asyncio.sleep(0.1)
-        self._LOGGER.info("Gateway reset")
+        if executed:
+            self._LOGGER.info("Gateway reset")
+        return executed
 
     async def factoryResetGateway(self):
         command = ServiceFactoryReset()
@@ -1835,7 +2213,8 @@ class Selve:
 
     async def setEvents(self, eventDevice = False, eventSensor = False, eventSender = False, eventLogging = False, eventDuty = False):
         command = ParamSetEvent(eventDevice, eventSensor, eventSender, eventLogging, eventDuty)
-        return await self.executeCommandSyncWithResponse(command)
+        response: ParamSetEventResponse = await self.executeCommandSyncWithResponse(command)
+        return self._executed(response)
 
 
     async def getEvents(self):
@@ -1926,6 +2305,8 @@ class Selve:
     async def deviceDelete(self, id: int):
         command = DeviceDelete(id)
         response: DeviceDeleteResponse = await self.executeCommandSyncWithResponse(command)
+        if self._executed(response):
+            self._forget_entry(id, SelveTypes.DEVICE)
         return self._executed(response)
 
     async def deviceWriteManual(self, id: int, address: int, name: str, config: DeviceType):
@@ -1936,14 +2317,16 @@ class Selve:
     async def deviceSavePos1(self, device: SelveDevice, type=DeviceCommandType.MANUAL):
         """Save current position as Position 1 for the device."""
         self._require_commeo(device)
-        await self.executeCommand(CommandSavePos1(device.id, type))
+        result = await self.executeCommand(CommandSavePos1(device.id, type))
         await self.updateCommeoDeviceValuesAsync(device.id)
+        return result
 
     async def deviceSavePos2(self, device: SelveDevice, type=DeviceCommandType.MANUAL):
         """Save current position as Position 2 for the device."""
         self._require_commeo(device)
-        await self.executeCommand(CommandSavePos2(device.id, type))
+        result = await self.executeCommand(CommandSavePos2(device.id, type))
         await self.updateCommeoDeviceValuesAsync(device.id)
+        return result
 
     async def commandResult(self):
         """Query the result of the last command execution."""
@@ -1952,8 +2335,8 @@ class Selve:
         return response
 
     async def updateCommeoDeviceValues(self, id: int):
-        response: DeviceGetValuesResponse = await self.executeCommandSyncWithResponse(DeviceGetValues(id))
-        self.updateCommeoDeviceValuesFromResponse(id, response)
+        # The dispatcher applies the values, to the id the reply carries.
+        await self.executeCommandSyncWithResponse(DeviceGetValues(id))
 
     async def updateCommeoDeviceValuesAsync(self, id: int):
         await self.executeCommand(DeviceGetValues(id))
@@ -1965,7 +2348,7 @@ class Selve:
             # abort response processing and strand the waiting future.
             self._LOGGER.debug("Values for unknown device id %s — ignored", id)
             return
-        dev.name = response.name if response.name else "None"
+        dev.name = response.name if response.name else ""
         dev.state = response.movementState if response.movementState else MovementState.UNKOWN.value
         # None = "position unknown" sentinel (0x8000): keep last known value.
         if response.value is not None:
@@ -2139,11 +2522,11 @@ class Selve:
         entry = self._commeo_pending.get(device_id)
         if entry is None:
             return
+        if result_command is not entry["drive"]:
+            return  # late result of an earlier command — not ours
         if entry["drive"] not in _COMMEO_VERIFIED_DRIVES:
             self._commeo_pending.pop(device_id, None)  # STOP etc.: done
             return
-        if result_command is not entry["drive"]:
-            return  # late result of an earlier command — not ours
         self._schedule_commeo_verify(
             device_id, COMMEO_VERIFY_DELAY + COMMEO_RETRY_STAGGER * position
         )
@@ -2196,16 +2579,20 @@ class Selve:
                 return
             if entry["retry_pending"]:
                 return  # a re-send is already on its way
+            answer = None
             if not entry["moved"]:
                 # Fresh values from the gateway; the response is applied via
                 # updateCommeoDeviceValuesFromResponse -> _note_commeo_feedback.
                 try:
-                    await self.deviceGetValues(device_id)
+                    answer = await self.deviceGetValues(device_id)
                 except Exception:
+                    answer = False
                     self._LOGGER.debug("Values query for device %s failed", device_id, exc_info=True)
             if self._commeo_pending.get(device_id) is not entry or entry["retry_pending"]:
                 return  # superseded while waiting for the values
             outcome = self._commeo_verify_outcome(device_id, entry)
+            if outcome == "stuck" and answer is False:
+                outcome = "unknown"  # no answer does not mean no movement
             if outcome == "stuck":
                 self._schedule_commeo_retry(
                     device_id, 0, reason="did not move after a reported success"
@@ -2294,12 +2681,21 @@ class Selve:
         if entry["moved"] or self._commeo_blocked(device_id):
             self._commeo_pending.pop(device_id, None)
             return  # it did start (or must not) while we were waiting
+        if self._replaced_targets(command):
+            self._commeo_pending.pop(device_id, None)
+            return  # by a drive sent directly via executeCommand()
         entry["retry_pending"] = False
         entry["last_sent"] = time.monotonic()
         try:
-            await self.executeCommand(command)
+            result = await self.executeCommand(command)
         except Exception:
             self._LOGGER.exception("Retry of Commeo command for device %s failed", device_id)
+            self._forget_unsent(device_id, command)
+            return
+        if result is False:
+            self._LOGGER.warning("Retry of Commeo command for device %s was not accepted", device_id)
+        if not result:
+            self._forget_unsent(device_id, command)
             return
         self._start_movement_polling(device_id)
 
@@ -2361,12 +2757,21 @@ class Selve:
         me = asyncio.current_task()
         elapsed = 0.0
         try:
-            while not self._stopThread.is_set() and elapsed < timeout:
+            while not self._closing and elapsed < timeout:
                 await asyncio.sleep(interval)
                 elapsed += interval
                 if self.getDevice(device_id, SelveTypes.DEVICE) is None:
                     break
-                await self.updateCommeoDeviceValuesAsync(device_id)
+                # A gateway that does not answer must not pile up queries, and
+                # the recovery reads all values when it is done.
+                if self._recovering or (
+                        self.txQ is not None and self.txQ.qsize() > len(self._movement_tasks)):
+                    continue
+                try:
+                    await self.updateCommeoDeviceValuesAsync(device_id)
+                except Exception as e:
+                    # Port gone: go on, or the state would stay "opening".
+                    self._LOGGER.debug("Movement poll of device %s failed: %s", device_id, e)
             if elapsed >= timeout:
                 # No stop confirmation arrived: don't let the optimistic
                 # UP_ON/DOWN_ON stand forever (it froze HA covers in
@@ -2426,21 +2831,26 @@ class Selve:
         an "UP" repeated after a "STOP" starts the shutter again.
         """
         seq = self._next_iveo_seq(actor_id)
+        session = self._session
         confirmed = False
         repeats = max(1, self.iveoRepeat)
         for attempt in range(repeats):
-            if not await self._await_duty_cycle():
+            # A STOP never waits: the shutter is moving, and the gateway itself
+            # knows best whether it may still transmit.
+            if command is not DriveCommandIveo.STOP and not await self._await_duty_cycle():
                 self._LOGGER.warning(
                     "IVEO actor %s: duty cycle still blocked, skipping remaining sends",
                     actor_id,
                 )
+                break
+            if self._closed_since(session):
                 break
             if self._iveo_seq[actor_id] != seq:
                 return None
             resp = await self._executeCommandSyncWithResponse(IveoManual(actor_id, command))
             if getattr(resp, "executed", False):
                 confirmed = True
-            if self._closing:
+            if self._closed_since(session):
                 break
             if attempt < repeats - 1:
                 await asyncio.sleep(self.iveoRepeatDelay)
@@ -2455,11 +2865,11 @@ class Selve:
         return confirmed
 
     async def _drive_iveo(self, actor_id: int, command: DriveCommandIveo,
-                          state: MovementState, position: int) -> None:
+                          state: MovementState, position: int) -> bool | None:
         self.setDeviceState(actor_id, state, SelveTypes.IVEO)
         confirmed = await self._send_iveo_command(actor_id, command)
         if confirmed is None:
-            return  # superseded: the newer command owns the state now
+            return None  # superseded: the newer command owns the state now
         # Only claim the new position when the gateway confirmed at least
         # one transmission — otherwise HA shows a move that never happened.
         if confirmed:
@@ -2471,6 +2881,30 @@ class Selve:
         else:
             # Nothing went out, so nothing is moving.
             self.setDeviceState(actor_id, MovementState.STOPPED_OFF, SelveTypes.IVEO)
+        return confirmed
+
+    async def _drive_commeo(self, device, cmd, state: MovementState | None = None) -> bool | None:
+        """Send a drive; see executeCommand() for the result."""
+        self._track_commeo_command(device.id, cmd)
+        result = False
+        try:
+            result = await self.executeCommand(cmd)
+        finally:
+            if not result:  # also if the caller was cancelled
+                self._forget_unsent(device.id, cmd)
+        if not result or self._still_wanted(cmd) is None:
+            return result  # not moving, or the newer command owns the state now
+        if state is not None:
+            device.state = state
+            self.addOrUpdateDevice(device, SelveTypes.DEVICE)
+        self._start_movement_polling(device.id)
+        return result
+
+    def _forget_unsent(self, device_id: int, cmd) -> None:
+        """The caller learns of the failure: no re-send behind their back."""
+        entry = self._commeo_pending.get(device_id)
+        if entry is not None and entry["command"] is cmd:
+            self._cancel_commeo_pending(device_id)
 
     @staticmethod
     def _require_commeo(device) -> None:
@@ -2481,87 +2915,67 @@ class Selve:
 
     async def moveDeviceUp(self, device: SelveDevice | IveoDevice, type=DeviceCommandType.MANUAL):
         if device.communicationType is CommunicationType.COMMEO:
-            cmd = CommandDriveUp(device.id, type)
-            self._track_commeo_command(device.id, cmd)
-            await self.executeCommand(cmd)
-            device.state = MovementState.UP_ON
-            self.addOrUpdateDevice(device, SelveTypes.DEVICE)
-            self._start_movement_polling(device.id)
+            return await self._drive_commeo(device, CommandDriveUp(device.id, type), MovementState.UP_ON)
         else:
-            await self._drive_iveo(device.id, DriveCommandIveo.UP, MovementState.UP_ON, 0)
+            return await self._drive_iveo(device.id, DriveCommandIveo.UP, MovementState.UP_ON, 0)
 
     async def moveDeviceDown(self, device: SelveDevice | IveoDevice, type=DeviceCommandType.MANUAL):
         if device.communicationType is CommunicationType.COMMEO:
-            cmd = CommandDriveDown(device.id, type)
-            self._track_commeo_command(device.id, cmd)
-            await self.executeCommand(cmd)
-            device.state = MovementState.DOWN_ON
-            self.addOrUpdateDevice(device, SelveTypes.DEVICE)
-            self._start_movement_polling(device.id)
+            return await self._drive_commeo(device, CommandDriveDown(device.id, type), MovementState.DOWN_ON)
         else:
-            await self._drive_iveo(device.id, DriveCommandIveo.DOWN, MovementState.DOWN_ON, 100)
+            return await self._drive_iveo(device.id, DriveCommandIveo.DOWN, MovementState.DOWN_ON, 100)
 
     async def moveDevicePos1(self, device: SelveDevice | IveoDevice, type=DeviceCommandType.MANUAL):
         if device.communicationType is CommunicationType.COMMEO:
-            cmd = CommandDrivePos1(device.id, type)
-            self._track_commeo_command(device.id, cmd)
-            await self.executeCommand(cmd)
-            self._start_movement_polling(device.id)
+            return await self._drive_commeo(device, CommandDrivePos1(device.id, type))
         else:
-            await self._drive_iveo(device.id, DriveCommandIveo.POS1, MovementState.UP_ON, 66)
+            return await self._drive_iveo(device.id, DriveCommandIveo.POS1, MovementState.UP_ON, 66)
 
     async def moveDevicePos2(self, device: SelveDevice | IveoDevice, type=DeviceCommandType.MANUAL):
         if device.communicationType is CommunicationType.COMMEO:
-            cmd = CommandDrivePos2(device.id, type)
-            self._track_commeo_command(device.id, cmd)
-            await self.executeCommand(cmd)
-            self._start_movement_polling(device.id)
+            return await self._drive_commeo(device, CommandDrivePos2(device.id, type))
         else:
-            await self._drive_iveo(device.id, DriveCommandIveo.POS2, MovementState.DOWN_ON, 33)
+            return await self._drive_iveo(device.id, DriveCommandIveo.POS2, MovementState.DOWN_ON, 33)
 
     async def moveDevicePos(self, device: SelveDevice, pos: int = 0, type=DeviceCommandType.MANUAL):
         self._require_commeo(device)
         cmd = CommandDrivePos(device.id, type, param=Util.percentageToValue(pos))
-        self._track_commeo_command(device.id, cmd)
-        await self.executeCommand(cmd)
-        self._start_movement_polling(device.id)
+        return await self._drive_commeo(device, cmd)
 
     async def moveDeviceStepUp(self, device: SelveDevice, degrees: int = 0, type=DeviceCommandType.MANUAL):
         self._require_commeo(device)
         cmd = CommandDriveStepUp(device.id, type, param=int(degrees))
-        self._track_commeo_command(device.id, cmd)
-        await self.executeCommand(cmd)
-        device.state = MovementState.UP_ON
-        self.addOrUpdateDevice(device, SelveTypes.DEVICE)
-        self._start_movement_polling(device.id)
+        return await self._drive_commeo(device, cmd, MovementState.UP_ON)
 
     async def moveDeviceStepDown(self, device: SelveDevice, degrees: int = 0, type=DeviceCommandType.MANUAL):
         self._require_commeo(device)
         cmd = CommandDriveStepDown(device.id, type, param=int(degrees))
-        self._track_commeo_command(device.id, cmd)
-        await self.executeCommand(cmd)
-        device.state = MovementState.DOWN_ON
-        self.addOrUpdateDevice(device, SelveTypes.DEVICE)
-        self._start_movement_polling(device.id)
+        return await self._drive_commeo(device, cmd, MovementState.DOWN_ON)
 
     async def stopDevice(self, device: SelveDevice | IveoDevice, type=DeviceCommandType.MANUAL):
         if device.communicationType is CommunicationType.COMMEO:
             self._stop_movement_polling(device.id)
             cmd = CommandStop(device.id, type)
             self._track_commeo_command(device.id, cmd)
-            await self.executeCommand(cmd)
-            await self.updateCommeoDeviceValuesAsync(device.id)
+            result = await self.executeCommand(cmd)
+            if result is False:
+                self._forget_unsent(device.id, cmd)
+                self._start_movement_polling(device.id)  # may still be moving
+            else:
+                await self.updateCommeoDeviceValuesAsync(device.id)
+            return result
         else:
             self._stop_iveo_travel_timer(device.id)
             confirmed = await self._send_iveo_command(device.id, DriveCommandIveo.STOP)
             if confirmed is None:
-                return  # superseded: the newer command owns the state now
+                return None  # superseded: the newer command owns the state now
             self.setDeviceState(device.id, MovementState.STOPPED_OFF, SelveTypes.IVEO)
             if confirmed:
                 # IVEO gives no position feedback: after a stop the position
                 # is genuinely unknown rather than "half open".
                 self.setDeviceValue(device.id, None, SelveTypes.IVEO)
                 self.setDeviceTargetValue(device.id, None, SelveTypes.IVEO)
+            return confirmed
 
 
     ## Group
@@ -2583,31 +2997,27 @@ class Selve:
     async def groupDelete(self, id: int):
         command = GroupDelete(id)
         response: GroupDeleteResponse = await self.executeCommandSyncWithResponse(command)
+        if self._executed(response):
+            self._forget_entry(id, SelveTypes.GROUP)
         return self._executed(response)
 
     async def moveGroupUp(self, group: SelveGroup, type=DeviceCommandType.MANUAL):
-        self._cancel_commeo_pending_for_group(group)
-        await self.executeCommandSyncWithResponse(CommandDriveUpGroup(group.id, type))
-        ids = Util.b64bytes_to_bitobject(group.mask)
-        for key, value in ids.items():
-            if value:
-                await self.updateCommeoDeviceValuesAsync(key)
+        return await self._drive_group(group, CommandDriveUpGroup(group.id, type))
 
     async def moveGroupDown(self, group: SelveGroup, type=DeviceCommandType.MANUAL):
-        self._cancel_commeo_pending_for_group(group)
-        await self.executeCommandSyncWithResponse(CommandDriveDownGroup(group.id, type))
-        ids = Util.b64bytes_to_bitobject(group.mask)
-        for key, value in ids.items():
-            if value:
-                await self.updateCommeoDeviceValuesAsync(key)
+        return await self._drive_group(group, CommandDriveDownGroup(group.id, type))
 
     async def stopGroup(self, group: SelveGroup, type=DeviceCommandType.MANUAL):
+        return await self._drive_group(group, CommandStopGroup(group.id, type))
+
+    async def _drive_group(self, group: SelveGroup, cmd) -> bool | None:
         self._cancel_commeo_pending_for_group(group)
-        await self.executeCommandSyncWithResponse(CommandStopGroup(group.id, type))
+        response = await self.executeCommandSyncWithResponse(cmd)
         ids = Util.b64bytes_to_bitobject(group.mask)
         for key, value in ids.items():
             if value:
                 await self.updateCommeoDeviceValuesAsync(key)
+        return self._drive_result(response)
 
 
     ### Iveo
@@ -2650,6 +3060,8 @@ class Selve:
         """
         command = IveoSetConfig(id, activity, type)
         response: IveoSetConfigResponse = await self.executeCommandSyncWithResponse(command)
+        if self._executed(response) and not activity:
+            self._forget_entry(id, SelveTypes.IVEO)  # no longer available (spec 11.5)
         return self._executed(response)
 
     async def iveoGetType(self, id: int):
@@ -2677,6 +3089,8 @@ class Selve:
     async def iveoFactoryReset(self, id: int):
         command = IveoFactory(id)
         response: IveoFactoryResponse = await self.executeCommandSyncWithResponse(command)
+        if self._executed(response):
+            self._forget_entry(id, SelveTypes.IVEO)
         return self._executed(response)
 
     async def iveoTeach(self, id: int):
@@ -2749,6 +3163,8 @@ class Selve:
     async def sensorDelete(self, id: int):
         command = SensorDelete(id)
         response: SensorDeleteResponse = await self.executeCommandSyncWithResponse(command)
+        if self._executed(response):
+            self._forget_entry(id, SelveTypes.SENSOR)
         return self._executed(response)
 
     async def sensorWriteManual(self, id: int, address: int, name: str):
@@ -2814,6 +3230,8 @@ class Selve:
     async def senSimFactory(self, id: int):
         command = SenSimFactory(id)
         response: SenSimFactoryResponse = await self.executeCommandSyncWithResponse(command)
+        if self._executed(response):
+            self._forget_entry(id, SelveTypes.SENSIM)
         return self._executed(response)
 
     async def senSimGetTest(self, id: int):
@@ -2881,6 +3299,8 @@ class Selve:
     async def senderDelete(self, id: int):
         command = SenderDelete(id)
         response: SenderDeleteResponse = await self.executeCommandSyncWithResponse(command)
+        if self._executed(response):
+            self._forget_entry(id, SelveTypes.SENDER)
         return self._executed(response)
 
     async def senderWriteManual(self, id: int, address: int, channel: int, resetCount: int, name: str):

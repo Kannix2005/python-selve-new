@@ -57,7 +57,7 @@ class TestMockCommands(unittest.TestCase):
     def test_move_device_up_command_success(self):
         """Test moveDeviceUp with a successful command response."""
         # Set up successful response
-        self.selve.executeCommand.return_value = None  # Successful command execution
+        self.selve.executeCommand.return_value = True  # accepted by the gateway
         
         # Run the test
         async def test_async():
@@ -200,7 +200,7 @@ class TestMockCommands(unittest.TestCase):
         mock_response.result = False  # Command failed
         
         # Configure executeCommandSyncWithResponse to return our mock
-        self.selve.executeCommandSyncWithResponse.return_value = mock_response
+        self.selve.executeCommandSyncWithResponse.return_value = False
         
         # Run the test
         async def test_async():

@@ -140,8 +140,8 @@ class CommandGroupManResponse(MethodResponse):
 class CommandResultResponse(MethodResponse):
     def __init__(self, name, parameters):
         super().__init__(name, parameters)
-        self.command = DriveCommandCommeo(int(parameters[0][1]))
-        self.commandType = DeviceCommandType(int(parameters[1][1]))
+        self.command = Util.toEnum(DriveCommandCommeo, parameters[0][1], None)
+        self.commandType = Util.toEnum(DeviceCommandType, parameters[1][1], None)
         self.executed = Util.toBool(parameters[2][1])
         self.successIds = [ b for b in Util.true_in_list(Util.b64bytes_to_bitlist(parameters[3][1]))]
         self.failedIds = [ b for b in Util.true_in_list(Util.b64bytes_to_bitlist(parameters[4][1]))]
