@@ -40,6 +40,8 @@ class Gateway:
         self.port_ok = True
         self.open_delay = 0.002
         self.silent, self.fault, self.refuse = set(), set(), set()
+        self.misread = {}          # method -> number of times it is not understood
+        self.replied = 0.0
         self.delay = {}            # method -> seconds, or callable(ints)
         self.position = {}         # raw value per device
         self.state = {}
@@ -117,7 +119,11 @@ class Gateway:
         self.writes.append((time.monotonic(), method, ints, xml))
         if method in self.silent:
             return
-        if method in self.fault:
+        if self.misread.get(method):
+            self.misread[method] -= 1
+            reply = ("<fault><array><string>Syntax error!</string>"
+                     "<int>8</int></array></fault>")
+        elif method in self.fault:
             reply = ("<fault><array><string>Duty Cycle is Reached!</string>"
                      "<int>14</int></array></fault>")
         else:
@@ -129,6 +135,7 @@ class Gateway:
 
     def reply(self, reply):
         if self.transport is not None:
+            self.replied = time.monotonic()
             self.transport.queue.put_nowait(f"<methodResponse>{reply}</methodResponse>")
 
 
@@ -175,6 +182,7 @@ def gateway(monkeypatch):
     monkeypatch.setattr(selve_mod, "SerialTransport", FakeTransport)
     monkeypatch.setattr(selve_mod, "_comports", lambda: [])
     monkeypatch.setattr(selve_mod, "RF_SEND_SPACING", SPACING)
+    monkeypatch.setattr(selve_mod, "_RX_TX_GAP", 0.001, raising=False)
     monkeypatch.setattr(selve_mod, "_REPLY_TIMEOUT", 0.4)
     monkeypatch.setattr(selve_mod, "_TX_REPLY_WAIT", 0.2)
     monkeypatch.setattr(selve_mod, "_RECOVERY_RETRY_DELAY", 0.05, raising=False)
@@ -956,6 +964,66 @@ def test_ids_outside_the_mask_are_rejected(id):
         Util.singlemask(id)
     with pytest.raises(ValueError):
         Util.multimask([1, id])
+
+
+# --- commands the gateway could not read (seen on real hardware) -------------
+
+RX_TX_GAP = getattr(selve_mod, "_RX_TX_GAP", 0)
+
+
+async def test_a_command_does_not_follow_a_reply_immediately(gw, gateway, monkeypatch):
+    # Written 0-1 ms after a reply, about 1 in 50 commands was a "Syntax error!".
+    monkeypatch.setattr(selve_mod, "_RX_TX_GAP", RX_TX_GAP)  # the real one
+    gaps = []
+    receive = gateway.receive
+
+    def measure(payload):
+        gaps.append(time.monotonic() - gateway.replied)
+        receive(payload)
+    gateway.receive = measure
+    await asyncio.gather(*(gw.deviceGetValues(i) for i in range(8)))
+    assert len(gaps) == 8
+    assert min(gaps) >= 0.015
+
+
+async def test_a_stop_the_gateway_could_not_read_is_sent_again_at_once(gw, gateway):
+    cover = _commeo(gw)
+    assert await gw.moveDeviceUp(cover) is True
+    gateway.misread["command.device"] = 1
+    start = time.monotonic()
+    assert await gw.stopDevice(cover) is True
+    assert gateway.drives() == ["UP", "STOP", "STOP"]
+    first, again = gateway.times("command.device")[1:]
+    assert again - first < 0.8 * SPACING  # nothing went on air: no RF gap
+    assert time.monotonic() - start < 2.5 * SPACING
+
+
+@pytest.mark.parametrize("command", ["teach", "query"])
+async def test_every_command_the_gateway_could_not_read_is_repeated(gw, gateway, command):
+    if command == "teach":  # never repeated otherwise, but this one was not carried out
+        gateway.misread["iveo.commandTeach"] = 1
+        assert await gw.iveoTeach(3) is True
+        assert len(gateway.sent("iveo.commandTeach")) == 2
+    else:
+        gateway.misread["device.getValues"] = 2
+        assert (await gw.deviceGetValues(3)).name == "device3"
+
+
+async def test_an_unreadable_drive_is_not_repeated_after_a_stop(gw, gateway):
+    cover = _commeo(gw)
+    gateway.misread["command.device"] = 1
+    gateway.delay["command.device"] = 0.03
+    up = asyncio.create_task(gw.moveDeviceUp(cover))
+    await _until(gateway.drives)
+    assert await gw.stopDevice(cover) is True
+    assert await up is None
+    assert gateway.drives() == ["UP", "STOP"]
+
+
+async def test_a_command_that_stays_unreadable_is_refused(gw, gateway):
+    gateway.misread["command.device"] = 99
+    assert await gw.stopDevice(_commeo(gw)) is False
+    assert gateway.drives() == ["STOP"] * 3
 
 
 # --- transport --------------------------------------------------------------

@@ -91,6 +91,15 @@ _RECOVERY_RETRY_DELAY = 30.0
 # Result of a command the TX loop could not write: unlike a fault this is not
 # an answer of the gateway, so the command may be repeated.
 _NOT_SENT = object()
+# Result of a command the gateway could not read ("Syntax error!"): it was not
+# carried out, so repeating it is safe for every command.
+_MISREAD = object()
+_MISREAD_FAULT = "8"
+_MISREAD_REPEATS = 2
+# The gateway needs a moment between its reply and the next command. Measured on
+# a real one: written 0-1 ms after a reply, about 1 in 50 commands was answered
+# with "Syntax error!", from 2 ms on none of 160.
+_RX_TX_GAP = 0.02
 # Not written because the situation changed while the port was being opened:
 # the TX loop has to decide again.
 _CHECK_AGAIN = object()
@@ -898,12 +907,16 @@ class Selve:
                     # waiting future with False right away instead of letting
                     # the caller run into its 10s timeout.
                     command = next((c for f, c in self._pending_futures if not f.done()), None)
-                    self._LOGGER.warning(
+                    misread = str(resp.message).strip() == _MISREAD_FAULT
+                    if misread and command is not None and _is_rf_drive(command):
+                        self._rf_last_write -= RF_SEND_SPACING  # nothing went on air
+                    log = self._LOGGER.info if misread else self._LOGGER.warning
+                    log(
                         "Gateway refused %s: %s (code %s)",
                         getattr(command, "method_name", None) or "a command",
                         resp.error_type, resp.message,
                     )
-                    if not self._resolve_next_future(False):
+                    if not self._resolve_next_future(_MISREAD if misread else False):
                         self._LOGGER.debug("(Selve RX): error response without pending future -> %s", resp)
                 elif resp not in (False, True, None):
                     if not self._resolve_next_future(
@@ -1131,6 +1144,9 @@ class Selve:
                 # The port may have been closed meanwhile: write() alone would
                 # reopen it, but nobody would read the replies.
                 await self._transport.start_reader(self.rxQ)
+                gap = self._last_rx + _RX_TX_GAP - time.monotonic()
+                if gap > 0:
+                    await asyncio.sleep(gap)
                 # No await between this check and the write.
                 if self._outdated(command):
                     return _CHECK_AGAIN
@@ -1614,7 +1630,16 @@ class Selve:
 
         Returns (answered, response). The response is False for a fault or
         without an answer and None if a newer drive replaced the command.
+        A command the gateway could not read is sent again.
         """
+        for _ in range(1 + _MISREAD_REPEATS):
+            answered, resp = await self._exchange_once(command)
+            if resp is not _MISREAD:
+                return answered, resp
+        self._LOGGER.warning("Gateway could not read %s", command.method_name)
+        return True, False
+
+    async def _exchange_once(self, command: Command):
         if self._closing:
             return True, False
         session = self._session

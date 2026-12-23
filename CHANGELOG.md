@@ -22,7 +22,8 @@ Result of a second code review. Every fix below has a regression test that faile
 ### Fixed - results and state
 - **Refused commands are reported.** `moveDevice*`, `stopDevice`, `deviceSavePos1/2`, `moveGroup*`, `stopGroup`, `setEvents` and `resetGateway` return `True` (accepted), `False` (refused, fault or no answer) or `None` (not sent, a newer command for the same cover replaced it). They returned `None` in every case, and the cover was shown as moving. The Commeo drives therefore wait for the gateway's reply now.
 - Gateway faults are logged as a warning with text and code, e.g. "Duty Cycle is Reached! (code 14)". They were only visible at debug level, if at all.
-- A fault is an answer: the command is not sent a second time. Only a missing reply is repeated.
+- A fault is an answer: the command is not sent a second time. Only a missing reply is repeated, and a command the gateway could not read ("Syntax error!"), which it did not carry out.
+- Commands follow a reply after 20 ms instead of immediately. On a real gateway about 1 in 50 commands written within 1 ms was answered with "Syntax error!".
 - **Replies are matched by id as well**, and the reply or fault of a command nobody waits for no longer ends up at the next one. A cover could show the name and position of another cover, and a successful `iveoTeach` could be reported as failed.
 - Covers no longer stay "opening"/"closing" when the command result arrives after the movement has ended, which affected mainly members of a group.
 - Device events no longer overwrite `device_type`, only `device_sub_type`. Home Assistant builds the unique id from it.

@@ -90,6 +90,7 @@ def fake_gateway(monkeypatch):
     monkeypatch.setattr(FakeTransport, "gateway_ports", None)
     monkeypatch.setattr(selve_mod, "SerialTransport", FakeTransport)
     monkeypatch.setattr(selve_mod, "RF_SEND_SPACING", 0.05)
+    monkeypatch.setattr(selve_mod, "_RX_TX_GAP", 0)
     monkeypatch.setattr(selve_mod, "_REPLY_TIMEOUT", 0.4)
     monkeypatch.setattr(selve_mod, "_TX_REPLY_WAIT", 0.2)
 
