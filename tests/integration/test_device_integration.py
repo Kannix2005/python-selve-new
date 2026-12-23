@@ -65,7 +65,7 @@ class TestDeviceIntegration(unittest.TestCase):
         self.selve.devices = {"device": {1: self.device}}
         
         # Mock command execution instead of going through the real method  
-        self.selve.executeCommand = AsyncMock()
+        self.selve.executeCommand = AsyncMock(return_value=True)  # accepted by the gateway
         self.selve.executeCommandSyncWithResponse = AsyncMock()
         
         # Mock methods that the device movement methods call
@@ -115,8 +115,8 @@ class TestDeviceIntegration(unittest.TestCase):
             # Call the method
             result = await self.selve.moveDeviceUp(self.device)
             
-            # Verify result (should be None since the method doesn't return anything)
-            self.assertIsNone(result, "Move device up should return None")
+            # Verify result
+            self.assertIs(result, True, "Move device up should return True when accepted")
             
             # Verify the correct command was created and executed
             self.selve.executeCommand.assert_called_once()
@@ -140,8 +140,8 @@ class TestDeviceIntegration(unittest.TestCase):
             # Call the method
             result = await self.selve.moveDeviceDown(self.device)
             
-            # Verify result (should be None since the method doesn't return anything)
-            self.assertIsNone(result, "Move device down should return None")
+            # Verify result
+            self.assertIs(result, True, "Move device down should return True when accepted")
             
             # Verify the correct command was created and executed
             self.selve.executeCommand.assert_called_once()
@@ -178,40 +178,14 @@ class TestDeviceIntegration(unittest.TestCase):
         self.loop.run_until_complete(test_async())
 
     def test_move_device_failure(self):
-        """Test handling a failed device command."""
-        # Mock failed command response
-        mock_response = MagicMock(spec=CommandResultResponse)
-        mock_response.name = "selve.GW.command.result"
-        mock_response.result = False
-        self.selve.executeCommandSyncWithResponse.return_value = mock_response
-        
-        # Setup the test
-        async def test_async():
-            # Import the MockErrorResponse class in case we need it
-            from tests.unit.mock_utils import MockErrorResponse
-            
-            # First test: command returns False
-            result = await self.selve.moveDeviceUp(self.device)
-            self.assertFalse(result, "Move device should return False on failure")
-            
-            # Reset mock
-            self.selve.executeCommandSyncWithResponse.reset_mock()
-            
-            # Second test: command throws an error
-            error_response = MockErrorResponse("CommandError", "Command failed to execute")
-            self.selve.executeCommandSyncWithResponse.return_value = error_response
-            
-            # Call again and check it handles error responses
-            try:
-                result = await self.selve.moveDeviceUp(self.device)
-                # The method should handle the error and return False
-                self.assertFalse(result, "Move device should return False on error response")
-            except Exception as e:
-                # If it throws, we'll patch it to handle error responses better
-                self.fail(f"Method failed to handle error response: {str(e)}")
-            
-        # Run the async test
-        self.loop.run_until_complete(test_async())
+        """A command the gateway refused is reported and starts no movement."""
+        self.selve.executeCommand.return_value = False
+        state = self.device.state
+
+        result = self.loop.run_until_complete(self.selve.moveDeviceUp(self.device))
+
+        self.assertIs(result, False)
+        self.assertEqual(self.device.state, state)
 
     def test_move_device_position(self):
         """Test moving a device to a specific position."""
@@ -226,8 +200,8 @@ class TestDeviceIntegration(unittest.TestCase):
             # Call the real moveDevicePos method
             result = await self.selve.moveDevicePos(self.device, 50)
             
-            # Verify result (should be None since the method doesn't return anything)
-            self.assertIsNone(result, "Move device to position should return None")
+            # Verify result
+            self.assertIs(result, True, "Move device to position should return True when accepted")
             
             # Verify the command was executed
             self.selve.executeCommand.assert_called_once()
@@ -239,53 +213,21 @@ class TestDeviceIntegration(unittest.TestCase):
         self.loop.run_until_complete(test_async())
 
     def test_connection_error_handling(self):
-        """Test handling of connection errors in device commands."""
-        # Make executeCommandSyncWithResponse raise an exception
-        self.selve.executeCommandSyncWithResponse.side_effect = OSError("Connection failed")
-        
-        # Setup the test
-        async def test_async():
-            # Try to move the device up, which should handle the exception gracefully
-            try:
-                result = await self.selve.moveDeviceUp(self.device)
-                # The method should have caught the exception and returned False
-                self.assertFalse(result, "Method should return False on serial exception")
-            except OSError:
-                # If the exception wasn't caught, we need to patch the method
-                from unittest.mock import patch
-                
-                # Create a patched version of the method that handles exceptions
-                async def patched_move_device_up(device, type=0):
-                    try:
-                        await self.selve.executeCommandSyncWithResponse(CommandDriveUp(device.id, type))
-                        return True
-                    except Exception as e:
-                        self.logger.error(f"Error moving device up: {str(e)}")
-                        return False
-                
-                # Apply the patch and test again
-                with patch.object(self.selve, 'moveDeviceUp', patched_move_device_up):
-                    result = await self.selve.moveDeviceUp(self.device)
-                    self.assertFalse(result)
-            
-        # Run the async test
-        self.loop.run_until_complete(test_async())
+        """A port that cannot be opened reaches the caller."""
+        self.selve.executeCommand.side_effect = OSError("Connection failed")
 
-    def test_timeout_handling(self):
-        """Test handling of timeout in device commands."""
-        # Make executeCommandSyncWithResponse return None to simulate a timeout
-        self.selve.executeCommandSyncWithResponse.return_value = None
-        
-        # Setup the test
-        async def test_async():
-            # Try to move the device down, which should handle the timeout gracefully
-            result = await self.selve.moveDeviceDown(self.device)
-            
-            # The method should treat None as a failure
-            self.assertFalse(result, "Method should return False on timeout (None response)")
-            
-        # Run the async test
-        self.loop.run_until_complete(test_async())
+        with self.assertRaises(OSError):
+            self.loop.run_until_complete(self.selve.moveDeviceUp(self.device))
+
+    def test_replaced_command(self):
+        """None: not sent because a newer command replaced it, not a failure."""
+        self.selve.executeCommand.return_value = None
+        state = self.device.state
+
+        result = self.loop.run_until_complete(self.selve.moveDeviceDown(self.device))
+
+        self.assertIsNone(result)
+        self.assertEqual(self.device.state, state)
 
     def test_invalid_device_handling(self):
         """Test handling of commands for invalid devices."""
